@@ -17,30 +17,30 @@
 		"dev": {
 			"name": "cryptofeecalc-api-dev",
 			"vars": {
-				"TRON_GRID_ENDPOINT": "https://api.trongrid.io",
-				"RATE_LIMIT_PER_MINUTE": "10",
-				"RATE_LIMIT_PER_HOUR": "100"
+				"TRON_GRID_ENDPOINT": "https://api.trongrid.io"
 			},
-			"kv_namespaces": [
+			// Built-in rate limiter: 10 requests per 60 s per client IP (no KV operations).
+			// namespace_id must be a positive integer, unique within the account.
+			"ratelimits": [
 				{
-					"binding": "RATE_LIMIT_KV",
-					"id": "244ebffabbe44238a7f43b0284739d0d",
-					"remote": true
+					"name": "RATE_LIMITER",
+					"namespace_id": "1002",
+					"simple": { "limit": 10, "period": 60 }
 				}
 			]
 		},
 		"prod": {
 			"name": "cryptofeecalc-api",
 			"vars": {
-				"TRON_GRID_ENDPOINT": "https://api.trongrid.io",
-				"RATE_LIMIT_PER_MINUTE": "10",
-				"RATE_LIMIT_PER_HOUR": "100"
+				"TRON_GRID_ENDPOINT": "https://api.trongrid.io"
 			},
-			"kv_namespaces": [
+			// Built-in rate limiter: 10 requests per 60 s per client IP (no KV operations).
+			// namespace_id must be a positive integer, unique within the account.
+			"ratelimits": [
 				{
-					"binding": "RATE_LIMIT_KV",
-					"id": "6b3440b50b1345dca6b213cddab79d73",
-					"remote": true
+					"name": "RATE_LIMITER",
+					"namespace_id": "1001",
+					"simple": { "limit": 10, "period": 60 }
 				}
 			]
 		}
