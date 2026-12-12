@@ -143,9 +143,15 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
   }
 }
 
-// Main worker handler
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+// The API is not a website: tell search engines not to index any response
+const withNoIndex = (response: Response): Response => {
+  const headers = new Headers(response.headers)
+  headers.set('X-Robots-Tag', 'noindex, nofollow')
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+const handleRequest = {
+  async handle(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
     const origin = getOrigin(request)
 
@@ -157,8 +163,8 @@ export default {
       })
     }
 
-    // Health check endpoint
-    if (url.pathname === '/health' && request.method === 'GET') {
+    // Health check endpoint (also served at the root, so crawlers get 200 instead of 404)
+    if ((url.pathname === '/health' || url.pathname === '/') && request.method === 'GET') {
       return jsonResponse({ status: 'ok' }, 200, request)
     }
 
@@ -205,5 +211,12 @@ export default {
 
     // 404 for all other routes
     return jsonResponse({ error: 'Not found' }, 404, request)
+  }
+}
+
+// Main worker handler
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return withNoIndex(await handleRequest.handle(request, env))
   }
 }
