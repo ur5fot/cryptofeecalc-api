@@ -34,8 +34,6 @@ Then edit `.dev.vars` and add your actual TRON Grid API key.
 | `TRON_GRID_API_KEY` | TronGrid API key (required) | — |
 | `TRON_GRID_ENDPOINT` | TronGrid API endpoint | `https://api.trongrid.io` |
 | `ALLOWED_ORIGINS` | CORS allowed origins (comma separated) | — |
-| `RATE_LIMIT_PER_MINUTE` | Requests per minute per IP | `10` |
-| `RATE_LIMIT_PER_HOUR` | Requests per hour per IP | `100` |
 
 Notes:
 - `ALLOWED_ORIGINS` is currently hardcoded in `src/worker.ts` (env wiring planned).
@@ -43,15 +41,14 @@ Notes:
 
 ## Rate Limiting
 
-Rate limiting uses KV binding `RATE_LIMIT_KV` with per-minute and per-hour limits.
+Rate limiting uses the built-in Workers Rate Limiting binding `RATE_LIMITER`
+(`ratelimits` in `wrangler.jsonc`), so it costs no KV operations.
 
-Defaults:
-- 10 requests per minute
-- 100 requests per hour
-
-Responses:
-- 429 includes `X-RateLimit-*` and `Retry-After`.
-- 2xx responses also include `X-RateLimit-*`.
+- Applies to `POST /api/estimate` only; `/health` and unknown paths are not counted.
+- Limit: 10 requests per 60 seconds per client IP (change `simple.limit` / `simple.period`;
+  the period can only be `10` or `60`, and `RATE_LIMIT_PERIOD_SECONDS` in `src/worker.ts` should match).
+- Counts are approximate and kept per Cloudflare location.
+- 429 responses include `Retry-After`.
 
 ## Scripts
 

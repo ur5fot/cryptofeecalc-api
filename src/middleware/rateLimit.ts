@@ -1,33 +1,17 @@
 /**
  * Rate Limiting Middleware for Cloudflare Workers
  *
- * Implements two-tier rate limiting:
- * 1. Minute limit: Max 10 requests per minute
- * 2. Hour limit: Max 100 requests per hour
+ * Uses the built-in Workers Rate Limiting binding instead of KV, so a request
+ * costs no KV reads or writes (the free plan allows only 1,000 KV writes a day).
+ *
+ * The limit and period are set in wrangler.jsonc (`ratelimits`), for example
+ * 10 requests per 60 seconds per client IP. Counts are kept per Cloudflare
+ * location and are approximate.
+ * https://developers.cloudflare.com/workers/runtime-apis/bindings/rate-limit/
  */
-
-interface RateLimitConfig {
-  perMinute: number
-  perHour: number
-}
-
-interface RateLimitHeaders {
-  limit: number
-  remaining: number
-  resetAt: number
-}
 
 interface RateLimitResult {
   response: Response | null
-  headers?: RateLimitHeaders
-}
-
-/**
- * Default rate limit configuration
- */
-const DEFAULT_CONFIG: RateLimitConfig = {
-  perMinute: 10,
-  perHour: 100
 }
 
 /**
@@ -41,153 +25,43 @@ function getClientIP(request: Request): string {
 }
 
 /**
- * Check and update rate limit for a specific time window
- */
-async function checkLimit(
-  kv: KVNamespace,
-  key: string,
-  limit: number,
-  ttl: number
-): Promise<{ count: number; allowed: boolean }> {
-  const current = await kv.get(key)
-  const count = current ? parseInt(current) + 1 : 1
-
-  if (count > limit) {
-    return { count, allowed: false }
-  }
-
-  // Update counter with TTL
-  await kv.put(key, count.toString(), { expirationTtl: ttl })
-
-  return { count, allowed: true }
-}
-
-/**
  * Rate limiting middleware
  *
  * @param request - Incoming request
- * @param env - Cloudflare Worker environment (with RATE_LIMIT_KV)
- * @param config - Optional rate limit configuration
- * @returns Rate limit response (429) or headers for successful responses
+ * @param env - Cloudflare Worker environment (with RATE_LIMITER binding)
+ * @param periodSeconds - Window configured for the binding, used for Retry-After
+ * @returns Rate limit response (429) or null when the request is allowed
  */
 export async function rateLimitMiddleware(
   request: Request,
-  env: { RATE_LIMIT_KV?: KVNamespace },
-  config: Partial<RateLimitConfig> = {}
+  env: { RATE_LIMITER?: RateLimit },
+  periodSeconds = 60
 ): Promise<RateLimitResult> {
-  // Skip if KV is not available (development mode)
-  if (!env.RATE_LIMIT_KV) {
-    console.warn('RATE_LIMIT_KV not configured, skipping rate limiting')
+  // Skip if the binding is not available
+  if (!env.RATE_LIMITER) {
+    console.warn('RATE_LIMITER not configured, skipping rate limiting')
     return { response: null }
   }
 
-  const finalConfig = { ...DEFAULT_CONFIG, ...config }
-  const ip = getClientIP(request)
-  const now = Date.now()
+  const { success } = await env.RATE_LIMITER.limit({ key: getClientIP(request) })
 
-  // Generate keys for different time windows
-  const minuteKey = `ratelimit:min:${ip}:${Math.floor(now / 60000)}`
-  const hourKey = `ratelimit:hour:${ip}:${Math.floor(now / 3600000)}`
-
-  // Check minute limit
-  const minuteCheck = await checkLimit(
-    env.RATE_LIMIT_KV,
-    minuteKey,
-    finalConfig.perMinute,
-    60 // 60 seconds TTL
-  )
-
-  if (!minuteCheck.allowed) {
-    const resetAt = Math.floor(now / 60000) * 60 + 60
-    const retryAfter = Math.ceil((resetAt * 1000 - now) / 1000)
-
-    return {
-      response: new Response(
-        JSON.stringify({
-          error: 'Rate limit exceeded',
-          message: `Maximum ${finalConfig.perMinute} requests per minute exceeded. Please try again in ${retryAfter} seconds.`
-        }),
-        {
-          status: 429,
-          headers: {
-            'Content-Type': 'application/json',
-            'X-RateLimit-Limit': finalConfig.perMinute.toString(),
-            'X-RateLimit-Remaining': '0',
-            'X-RateLimit-Reset': resetAt.toString(),
-            'Retry-After': retryAfter.toString()
-          }
-        }
-      )
-    }
+  if (success) {
+    return { response: null }
   }
-
-  // Check hour limit
-  const hourCheck = await checkLimit(
-    env.RATE_LIMIT_KV,
-    hourKey,
-    finalConfig.perHour,
-    3600 // 1 hour TTL
-  )
-
-  if (!hourCheck.allowed) {
-    const resetAt = Math.floor(now / 3600000) * 3600 + 3600
-    const retryAfter = Math.ceil((resetAt * 1000 - now) / 1000)
-
-    return {
-      response: new Response(
-        JSON.stringify({
-          error: 'Rate limit exceeded',
-          message: `Maximum ${finalConfig.perHour} requests per hour exceeded. Please try again in ${Math.ceil(retryAfter / 60)} minutes.`
-        }),
-        {
-          status: 429,
-          headers: {
-            'Content-Type': 'application/json',
-            'X-RateLimit-Limit': finalConfig.perHour.toString(),
-            'X-RateLimit-Remaining': '0',
-            'X-RateLimit-Reset': resetAt.toString(),
-            'Retry-After': retryAfter.toString()
-          }
-        }
-      )
-    }
-  }
-
-  // All checks passed - request is allowed
-  const minuteRemaining = Math.max(0, finalConfig.perMinute - minuteCheck.count)
-  const hourRemaining = Math.max(0, finalConfig.perHour - hourCheck.count)
-  const minuteResetAt = Math.floor(now / 60000) * 60 + 60
-  const hourResetAt = Math.floor(now / 3600000) * 3600 + 3600
-
-  const minuteRatio = minuteRemaining / finalConfig.perMinute
-  const hourRatio = hourRemaining / finalConfig.perHour
-  const useHour = hourRatio < minuteRatio
 
   return {
-    response: null,
-    headers: useHour
-      ? { limit: finalConfig.perHour, remaining: hourRemaining, resetAt: hourResetAt }
-      : { limit: finalConfig.perMinute, remaining: minuteRemaining, resetAt: minuteResetAt }
+    response: new Response(
+      JSON.stringify({
+        error: 'Rate limit exceeded',
+        message: `Too many requests. Please try again in ${periodSeconds} seconds.`
+      }),
+      {
+        status: 429,
+        headers: {
+          'Content-Type': 'application/json',
+          'Retry-After': periodSeconds.toString()
+        }
+      }
+    )
   }
-}
-
-/**
- * Add rate limit headers to successful response
- */
-export function addRateLimitHeaders(
-  response: Response,
-  remaining: number,
-  limit: number,
-  resetAt: number
-): Response {
-  const headers = new Headers(response.headers)
-  headers.set('X-RateLimit-Limit', limit.toString())
-  headers.set('X-RateLimit-Remaining', remaining.toString())
-  headers.set('X-RateLimit-Reset', resetAt.toString())
-
-  return new Response(response.body, {
-    status: response.status,
-    statusText: response.statusText,
-    headers
-  })
 }

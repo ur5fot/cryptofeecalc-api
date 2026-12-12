@@ -1,6 +1,6 @@
 import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
-import { addRateLimitHeaders, rateLimitMiddleware } from './middleware/rateLimit'
+import { rateLimitMiddleware } from './middleware/rateLimit'
 
 // Configuration
 const ALLOWED_ORIGINS = [
@@ -11,8 +11,8 @@ const ALLOWED_ORIGINS = [
 
 const MAX_SIGNATURE_COUNT = 10
 const SIGNATURE_SIZE_BYTES = 65
-const DEFAULT_RATE_LIMIT_PER_MINUTE = 10
-const DEFAULT_RATE_LIMIT_PER_HOUR = 100
+// Must match `simple.period` of the RATE_LIMITER binding in wrangler.jsonc
+const RATE_LIMIT_PERIOD_SECONDS = 60
 
 // Utility functions
 const getOrigin = (request: any) => request.headers.get('Origin')
@@ -52,11 +52,6 @@ const toBigInt = (value: number | string) => {
   } catch {
     return 0n
   }
-}
-
-const parseRateLimit = (value: string | undefined, fallback: number) => {
-  const parsed = Number.parseInt(value || '', 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
 }
 
 const safeDiff = (value: bigint) => (value < 0n ? 0n : value)
@@ -178,9 +173,6 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
     const origin = getOrigin(request)
-    let rateLimitHeaders:
-      | { limit: number; remaining: number; resetAt: number }
-      | undefined
 
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
@@ -190,12 +182,15 @@ export default {
       })
     }
 
-    // Rate limiting check (skip for health endpoint)
-    if (url.pathname !== '/health') {
-      const rateLimitResult = await rateLimitMiddleware(request, env, {
-        perMinute: parseRateLimit(env.RATE_LIMIT_PER_MINUTE, DEFAULT_RATE_LIMIT_PER_MINUTE),
-        perHour: parseRateLimit(env.RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_HOUR)
-      })
+    // Health check endpoint
+    if (url.pathname === '/health' && request.method === 'GET') {
+      return jsonResponse({ status: 'ok' }, 200, request)
+    }
+
+    // Estimate endpoint
+    if (url.pathname === '/api/estimate' && request.method === 'POST') {
+      // Rate limit only this endpoint, so unknown paths (bots, scanners) cost nothing
+      const rateLimitResult = await rateLimitMiddleware(request, env, RATE_LIMIT_PERIOD_SECONDS)
       if (rateLimitResult.response) {
         // Add CORS headers to rate limit response
         const headers = new Headers(rateLimitResult.response.headers)
@@ -209,33 +204,7 @@ export default {
           headers
         })
       }
-      rateLimitHeaders = rateLimitResult.headers
-    }
 
-    const applyRateLimitHeaders = (response: Response) => {
-      if (!rateLimitHeaders) {
-        return response
-      }
-
-      if (response.status < 200 || response.status >= 300) {
-        return response
-      }
-
-      return addRateLimitHeaders(
-        response,
-        rateLimitHeaders.remaining,
-        rateLimitHeaders.limit,
-        rateLimitHeaders.resetAt
-      )
-    }
-
-    // Health check endpoint
-    if (url.pathname === '/health' && request.method === 'GET') {
-      return applyRateLimitHeaders(jsonResponse({ status: 'ok' }, 200, request))
-    }
-
-    // Estimate endpoint
-    if (url.pathname === '/api/estimate' && request.method === 'POST') {
       let payload = null
 
       try {
@@ -252,7 +221,7 @@ export default {
           return jsonResponse(result, 400, request)
         }
 
-        return applyRateLimitHeaders(jsonResponse(result, 200, request))
+        return jsonResponse(result, 200, request)
       } catch (error) {
         console.error('Unexpected error:', error)
         return jsonResponse({ error: 'Internal server error.' }, 500, request)

@@ -7,15 +7,15 @@
 
 ## Ключевые файлы
 - `src/worker.ts` — маршруты, CORS, rate limit, основная логика.
-- `src/middleware/rateLimit.ts` — лимиты по минуте/часу через KV.
+- `src/middleware/rateLimit.ts` — лимит запросов через встроенный Rate Limiting binding (без KV).
 - `src/types.ts` — типы API и Env.
-- `wrangler.jsonc` — окружения, vars, KV bindings.
+- `wrangler.jsonc` — окружения, vars, rate limit binding.
 - `package.json` — скрипты dev/deploy.
 
 ## Переменные и bindings
 - Secret: `TRON_GRID_API_KEY` (через `wrangler secret put` для dev/prod).
-- Vars: `TRON_GRID_ENDPOINT`, `RATE_LIMIT_PER_MINUTE`, `RATE_LIMIT_PER_HOUR`.
-- KV binding: `RATE_LIMIT_KV`.
+- Vars: `TRON_GRID_ENDPOINT`.
+- Rate limit binding: `RATE_LIMITER` (`ratelimits`, 10 запросов / 60 с на IP, только `POST /api/estimate`).
 - Для прод‑деплоя использовать `wrangler deploy --env prod`, чтобы применялись `env.prod.vars`.
 
 ## Эндпоинты
