@@ -8,9 +8,14 @@ export interface EstimateRequest {
 }
 
 export interface BandwidthInfo {
+    /** Staked + free Bandwidth left, for display; the network never combines them */
     available: string
+    stakedAvailable?: string
+    freeAvailable?: string
     usedBytes: string
     priceSunPerByte: string
+    /** Which source pays: own/delegated stake, the free daily allowance, or a TRX burn */
+    source?: 'staked' | 'free' | 'burn'
     burnSun: string
 }
 
@@ -23,7 +28,10 @@ export interface EstimateResponse {
     from: string
     to: string
     bandwidth: BandwidthInfo
+    recipientActivated?: boolean
     createAccountFeeSun: string
+    /** Extra fee when the transaction carries more than one signature */
+    multiSignFeeSun?: string
     totalFeeSun: string
     totalFeeTrx: number
 }
