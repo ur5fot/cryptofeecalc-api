@@ -1,6 +1,7 @@
 import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
 import { rateLimitMiddleware } from './middleware/rateLimit'
+import { calculateTrxFee, readFeeChainParams } from './fee'
 
 // Configuration
 const ALLOWED_ORIGINS = [
@@ -10,7 +11,6 @@ const ALLOWED_ORIGINS = [
 ] as const
 
 const MAX_SIGNATURE_COUNT = 10
-const SIGNATURE_SIZE_BYTES = 65
 // Must match `simple.period` of the RATE_LIMITER binding in wrangler.jsonc
 const RATE_LIMIT_PERIOD_SECONDS = 60
 
@@ -40,21 +40,6 @@ const initTronWeb = (env: Env) =>
     fullHost: env.TRON_GRID_ENDPOINT,
     headers: env.TRON_GRID_API_KEY ? { 'TRON-PRO-API-KEY': env.TRON_GRID_API_KEY } : {}
   })
-
-const getParamValue = (params: any[], key: string, fallback: any) => {
-  const match = params.find((param) => param.key === key)
-  return match ? match.value : fallback
-}
-
-const toBigInt = (value: number | string) => {
-  try {
-    return BigInt(value || 0)
-  } catch {
-    return 0n
-  }
-}
-
-const safeDiff = (value: bigint) => (value < 0n ? 0n : value)
 
 // Validation
 const validateEstimateRequest = (body: EstimateRequest) => {
@@ -116,33 +101,18 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       tronWeb.trx.getAccount(to)
     ])
 
-    const bandwidthPrice = toBigInt(getParamValue(chainParams, 'getTransactionFee', 1000))
-    const createAccountFee = toBigInt(
-      getParamValue(
-        chainParams,
-        'getCreateNewAccountFeeInSystemContract',
-        getParamValue(chainParams, 'getCreateAccountFee', 0)
-      )
-    )
-
+    const params = readFeeChainParams(chainParams)
     const tx = await tronWeb.transactionBuilder.sendTrx(to, +amountSun, from)
-    const rawSize = BigInt(Math.ceil(tx.raw_data_hex.length / 2))
     const signatures = Math.max(1, Number(signatureCount) || 1)
-    const txSize = rawSize + BigInt(SIGNATURE_SIZE_BYTES * signatures)
+    const accountExists = Boolean(toAccount && (toAccount.address || toAccount.create_time))
 
-    const freeLimit = toBigInt(resources.freeNetLimit)
-    const freeUsed = toBigInt(resources.freeNetUsed)
-    const stakedLimit = toBigInt(resources.NetLimit)
-    const stakedUsed = toBigInt(resources.NetUsed)
-    const bandwidthAvailable = safeDiff(freeLimit - freeUsed) + safeDiff(stakedLimit - stakedUsed)
-
-    const bandwidthDeficit = txSize > bandwidthAvailable ? txSize - bandwidthAvailable : 0n
-    const bandwidthBurn = bandwidthDeficit * bandwidthPrice
-
-    const accountExists = toAccount && (toAccount.address || toAccount.create_time)
-    const createAccountBurn = accountExists ? 0n : createAccountFee
-
-    const totalFeeSun = bandwidthBurn + createAccountBurn
+    const fee = calculateTrxFee({
+      rawDataHex: tx.raw_data_hex,
+      signatureCount: signatures,
+      resources,
+      params,
+      recipientExists: accountExists
+    })
 
     return {
       chain: 'tron',
@@ -152,14 +122,19 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       from,
       to,
       bandwidth: {
-        available: bandwidthAvailable.toString(),
-        usedBytes: txSize.toString(),
-        priceSunPerByte: bandwidthPrice.toString(),
-        burnSun: bandwidthBurn.toString()
+        available: (fee.stakedAvailable + fee.freeAvailable).toString(),
+        stakedAvailable: fee.stakedAvailable.toString(),
+        freeAvailable: fee.freeAvailable.toString(),
+        usedBytes: fee.bandwidthBytes.toString(),
+        priceSunPerByte: params.transactionFee.toString(),
+        source: fee.bandwidthSource,
+        burnSun: fee.bandwidthBurnSun.toString()
       },
-      createAccountFeeSun: createAccountBurn.toString(),
-      totalFeeSun: totalFeeSun.toString(),
-      totalFeeTrx: Number(totalFeeSun) / 1_000_000
+      recipientActivated: accountExists,
+      createAccountFeeSun: fee.createAccountFeeSun.toString(),
+      multiSignFeeSun: fee.multiSignFeeSun.toString(),
+      totalFeeSun: fee.totalFeeSun.toString(),
+      totalFeeTrx: Number(fee.totalFeeSun) / 1_000_000
     }
   } catch (error) {
     // Don't expose internal error details in production

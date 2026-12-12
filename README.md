@@ -56,6 +56,7 @@ Rate limiting uses the built-in Workers Rate Limiting binding `RATE_LIMITER`
 |---------|-------------|
 | `npm run dev` | Start local development server (Wrangler) |
 | `npm run type-check` | Run TypeScript type checking |
+| `npm test` | Run fee calculation tests (Vitest) |
 | `npm run deploy:dev` | Deploy to dev environment |
 | `npm run deploy:prod` | Deploy to production |
 | `npm run sync-types` | Sync types to frontend project |
