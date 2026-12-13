@@ -1,8 +1,24 @@
 import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
 import { rateLimitMiddleware } from './middleware/rateLimit'
-import { calculateTrxFee, readFeeChainParams } from './fee'
-import { checkBalance, detectSignatureRequirement, type SenderAccount } from './wallet'
+import { calculateTrxFee, readFeeChainParams, toBigInt } from './fee'
+import {
+  checkBalance,
+  detectSignatureRequirement,
+  TRIGGER_SMART_CONTRACT_TYPE,
+  type SenderAccount
+} from './wallet'
+import {
+  BALANCE_OF_FUNCTION,
+  calculateEnergyFee,
+  checkTokenBalance,
+  decodeUint256,
+  parseTokenAmount,
+  TRANSFER_FUNCTION,
+  TRC20_FEE_LIMIT_SUN,
+  USDT_CONTRACT,
+  USDT_DECIMALS
+} from './trc20'
 import { handleFeedback } from './feedback'
 
 // Configuration
@@ -13,6 +29,7 @@ const ALLOWED_ORIGINS = [
 ] as const
 
 const MAX_SIGNATURE_COUNT = 10
+const SUPPORTED_ASSETS = ['TRX', 'USDT']
 // Must match `simple.period` of the RATE_LIMITER binding in wrangler.jsonc
 const RATE_LIMIT_PERIOD_SECONDS = 60
 
@@ -53,8 +70,8 @@ const validateEstimateRequest = (body: EstimateRequest) => {
     return { valid: false, error: 'Only chain=tron is supported.' }
   }
 
-  if (!asset || asset.toUpperCase() !== 'TRX') {
-    return { valid: false, error: 'Only asset=TRX is supported.' }
+  if (!asset || !SUPPORTED_ASSETS.includes(asset.toUpperCase())) {
+    return { valid: false, error: 'Only asset=TRX or asset=USDT is supported.' }
   }
 
   if (!amount || !from || !to) {
@@ -64,6 +81,10 @@ const validateEstimateRequest = (body: EstimateRequest) => {
   // Validate amount format
   if (!/^\d+\.?\d*$/.test(amount.toString()) || parseFloat(amount.toString()) <= 0) {
     return { valid: false, error: 'Invalid amount format. Must be a positive number.' }
+  }
+
+  if (asset.toUpperCase() === 'USDT' && parseTokenAmount(amount.toString(), USDT_DECIMALS) === null) {
+    return { valid: false, error: `USDT amounts can have at most ${USDT_DECIMALS} decimal places.` }
   }
 
   // Validate TRON addresses
@@ -90,13 +111,29 @@ const validateEstimateRequest = (body: EstimateRequest) => {
 // getAccount returns {} for an address that was never activated
 const accountIsActivated = (account: any) => Boolean(account && (account.address || account.create_time))
 
+const signatureInfo = (
+  signatures: number,
+  manual: boolean,
+  detected: ReturnType<typeof detectSignatureRequirement>
+) => ({
+  count: signatures,
+  source: manual ? 'manual' : 'auto',
+  required: detected.count,
+  permissionId: detected.permissionId,
+  permissionName: detected.permissionName
+})
+
 // Core estimation logic
-const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
+const estimateFee = async (tronWeb: TronWeb, body: any) => {
   const validation = validateEstimateRequest(body)
   if (!validation.valid) {
     return { error: validation.error }
   }
 
+  return String(body.asset).toUpperCase() === 'USDT' ? estimateUsdtFee(tronWeb, body) : estimateTrxFee(tronWeb, body)
+}
+
+const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
   const { amount, from, to, signatureCount } = body
 
   try {
@@ -153,13 +190,7 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
         source: fee.bandwidthSource,
         burnSun: fee.bandwidthBurnSun.toString()
       },
-      signatures: {
-        count: signatures,
-        source: manual ? 'manual' : 'auto',
-        required: detected.count,
-        permissionId: detected.permissionId,
-        permissionName: detected.permissionName
-      },
+      signatures: signatureInfo(signatures, manual, detected),
       sender: {
         balanceSun: balance.balanceSun.toString(),
         totalDebitSun: balance.totalDebitSun.toString(),
@@ -175,6 +206,160 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
   } catch (error) {
     // Don't expose internal error details in production
     console.error('Estimation error:', error)
+    return { error: 'Failed to estimate fee. Please check your inputs and try again.' }
+  }
+}
+
+/** balanceOf(address) on the USDT contract, in the token's smallest units. */
+const readUsdtBalance = async (tronWeb: TronWeb, address: string, caller: string): Promise<bigint> => {
+  const res: any = await tronWeb.transactionBuilder.triggerConstantContract(
+    USDT_CONTRACT,
+    BALANCE_OF_FUNCTION,
+    {},
+    [{ type: 'address', value: address }],
+    caller
+  )
+  return decodeUint256(res?.constant_result?.[0])
+}
+
+const estimateUsdtFee = async (tronWeb: TronWeb, body: any) => {
+  const { amount, from, to, signatureCount } = body
+
+  try {
+    const amountUnits = parseTokenAmount(String(amount), USDT_DECIMALS) as bigint
+
+    const [resources, chainParams, fromAccount, toAccount] = await Promise.all([
+      tronWeb.trx.getAccountResources(from),
+      tronWeb.trx.getChainParameters(),
+      tronWeb.trx.getAccount(from),
+      tronWeb.trx.getAccount(to)
+    ])
+
+    if (!accountIsActivated(fromAccount)) {
+      return { error: 'The sender address is not activated yet: it has never received TRX, so it cannot send.' }
+    }
+
+    const [senderTokens, recipientTokens] = await Promise.all([
+      readUsdtBalance(tronWeb, from, from),
+      readUsdtBalance(tronWeb, to, from)
+    ])
+
+    if (senderTokens === 0n) {
+      return { error: 'The sender address has no USDT, so it cannot send USDT.' }
+    }
+
+    const token = checkTokenBalance(senderTokens, amountUnits)
+
+    // Run the transfer as a constant call to get its Energy. A transfer above
+    // the balance would revert, so with too little USDT run the largest one
+    // that goes through: the Energy does not depend on the amount.
+    const simulatedUnits = token.sufficient ? amountUnits : senderTokens
+    let simulation: any
+    try {
+      simulation = await tronWeb.transactionBuilder.triggerConstantContract(
+        USDT_CONTRACT,
+        TRANSFER_FUNCTION,
+        {},
+        [{ type: 'address', value: to }, { type: 'uint256', value: simulatedUnits.toString() }],
+        from
+      )
+    } catch (error) {
+      console.error('USDT transfer simulation failed:', error)
+      return { error: 'The USDT contract would reject this transfer, so it cannot be sent.' }
+    }
+    if (!simulation?.result?.result) {
+      return { error: 'The USDT contract would reject this transfer, so it cannot be sent.' }
+    }
+
+    const params = readFeeChainParams(chainParams)
+    const detected = detectSignatureRequirement(fromAccount as SenderAccount, TRIGGER_SMART_CONTRACT_TYPE)
+    const manual = hasManualSignatureCount(signatureCount)
+    const signatures = manual ? Number(signatureCount) : detected.count
+
+    // Built locally the way a wallet builds it (fee_limit and Permission_id
+    // included), for its exact size; nothing is sent to the node
+    const built: any = await tronWeb.transactionBuilder.triggerSmartContract(
+      USDT_CONTRACT,
+      TRANSFER_FUNCTION,
+      {
+        feeLimit: TRC20_FEE_LIMIT_SUN,
+        txLocal: true,
+        ...(detected.permissionId > 0 ? { permissionId: detected.permissionId } : {})
+      },
+      [{ type: 'address', value: to }, { type: 'uint256', value: amountUnits.toString() }],
+      from
+    )
+
+    // A TRC20 transfer never creates a TRON account, so the normal Bandwidth
+    // rules apply even when the recipient address is not activated
+    const bandwidth = calculateTrxFee({
+      rawDataHex: built.transaction.raw_data_hex,
+      signatureCount: signatures,
+      resources,
+      params,
+      recipientExists: true
+    })
+    const energy = calculateEnergyFee({
+      required: toBigInt(simulation.energy_used),
+      resources: resources as any,
+      energyFee: params.energyFee
+    })
+
+    const totalFeeSun = bandwidth.totalFeeSun + energy.burnSun
+    // No TRX moves, but the fee is paid in TRX from the same address
+    const trx = checkBalance((fromAccount as SenderAccount).balance, 0n, totalFeeSun)
+
+    return {
+      chain: 'tron',
+      asset: 'USDT',
+      amount,
+      amountSun: '0',
+      from,
+      to,
+      token: {
+        symbol: 'USDT',
+        contract: USDT_CONTRACT,
+        decimals: USDT_DECIMALS,
+        amountUnits: amountUnits.toString(),
+        senderBalanceUnits: senderTokens.toString(),
+        recipientBalanceUnits: recipientTokens.toString(),
+        recipientHasToken: recipientTokens > 0n,
+        sufficientBalance: token.sufficient,
+        shortfallUnits: token.shortfall.toString()
+      },
+      energy: {
+        required: energy.required.toString(),
+        penalty: toBigInt(simulation.energy_penalty).toString(),
+        available: energy.available.toString(),
+        fromStake: energy.fromStake.toString(),
+        burned: energy.burned.toString(),
+        priceSunPerEnergy: params.energyFee.toString(),
+        burnSun: energy.burnSun.toString()
+      },
+      bandwidth: {
+        available: bandwidth.usableAvailable.toString(),
+        stakedAvailable: bandwidth.stakedAvailable.toString(),
+        freeAvailable: bandwidth.freeAvailable.toString(),
+        usedBytes: bandwidth.bandwidthBytes.toString(),
+        priceSunPerByte: params.transactionFee.toString(),
+        source: bandwidth.bandwidthSource,
+        burnSun: bandwidth.bandwidthBurnSun.toString()
+      },
+      signatures: signatureInfo(signatures, manual, detected),
+      sender: {
+        balanceSun: trx.balanceSun.toString(),
+        totalDebitSun: trx.totalDebitSun.toString(),
+        sufficientBalance: trx.sufficient,
+        shortfallSun: trx.shortfallSun.toString()
+      },
+      recipientActivated: accountIsActivated(toAccount),
+      createAccountFeeSun: '0',
+      multiSignFeeSun: bandwidth.multiSignFeeSun.toString(),
+      totalFeeSun: totalFeeSun.toString(),
+      totalFeeTrx: Number(totalFeeSun) / 1_000_000
+    }
+  } catch (error) {
+    console.error('USDT estimation error:', error)
     return { error: 'Failed to estimate fee. Please check your inputs and try again.' }
   }
 }
@@ -239,7 +424,7 @@ const handleRequest = {
 
       try {
         const tronWeb = initTronWeb(env)
-        const result = await estimateTrxFee(tronWeb, payload)
+        const result: any = await estimateFee(tronWeb, payload)
 
         if (result.error) {
           return jsonResponse(result, 400, request)

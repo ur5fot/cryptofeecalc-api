@@ -14,6 +14,8 @@ import { toBigInt } from './fee'
 
 /** Contract type number of TransferContract (TRX transfer) */
 export const TRANSFER_CONTRACT_TYPE = 1
+/** Contract type number of TriggerSmartContract (TRC20 transfer, any contract call) */
+export const TRIGGER_SMART_CONTRACT_TYPE = 31
 
 export interface PermissionKey {
   address?: string
@@ -38,7 +40,7 @@ export interface SenderAccount {
 }
 
 export interface SignatureRequirement {
-  /** Fewest signatures that can authorize a TRX transfer from this account */
+  /** Fewest signatures that can authorize this kind of transaction from the account */
   count: number
   /** Permission that needs that many: 0 = owner, 2+ = an active permission */
   permissionId: number
@@ -71,12 +73,16 @@ export const minSignaturesFor = (permission: AccountPermission): number | null =
 }
 
 /**
- * Signatures a TRX transfer from this account needs. An account that never
+ * Signatures a transaction of this contract type (TRX transfer by default)
+ * needs from this account. An account that never
  * changed its permissions has the default owner permission: one key, one
  * signature. On a tie the owner permission wins, because wallets use it by
  * default and its transaction carries no Permission_id field.
  */
-export const detectSignatureRequirement = (account: SenderAccount): SignatureRequirement => {
+export const detectSignatureRequirement = (
+  account: SenderAccount,
+  contractType: number = TRANSFER_CONTRACT_TYPE
+): SignatureRequirement => {
   const candidates: SignatureRequirement[] = []
 
   const owner = account.owner_permission
@@ -90,7 +96,7 @@ export const detectSignatureRequirement = (account: SenderAccount): SignatureReq
   }
 
   for (const active of account.active_permission ?? []) {
-    if (!allowsContractType(active.operations, TRANSFER_CONTRACT_TYPE)) continue
+    if (!allowsContractType(active.operations, contractType)) continue
     const count = minSignaturesFor(active)
     if (count === null) continue
     candidates.push({
