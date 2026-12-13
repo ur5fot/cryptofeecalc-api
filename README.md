@@ -176,7 +176,7 @@ Estimate TRX transfer fee.
 | `amount` | string | Yes | Amount in TRX (e.g., `"100"`) |
 | `from` | string | Yes | Sender TRON address |
 | `to` | string | Yes | Recipient TRON address |
-| `signatureCount` | number | No | Number of signatures (1-10, default: 1) |
+| `signatureCount` | number | No | Number of signatures (1-10). Leave out to read it from the sender's permissions |
 
 **Success Response (200):**
 ```json
@@ -189,11 +189,18 @@ Estimate TRX transfer fee.
   "to": "TYukBQZ2XXCcRCReAUguyXncCWNY9CEiDQ",
   "bandwidth": {
     "available": "600",
-    "usedBytes": "264",
+    "stakedAvailable": "0",
+    "freeAvailable": "600",
+    "usedBytes": "268",
     "priceSunPerByte": "1000",
+    "source": "free",
     "burnSun": "0"
   },
+  "signatures": { "count": 1, "source": "auto", "required": 1, "permissionId": 0, "permissionName": "owner" },
+  "sender": { "balanceSun": "250000000", "totalDebitSun": "100000000", "sufficientBalance": true, "shortfallSun": "0" },
+  "recipientActivated": true,
   "createAccountFeeSun": "0",
+  "multiSignFeeSun": "0",
   "totalFeeSun": "0",
   "totalFeeTrx": 0
 }
@@ -203,11 +210,20 @@ Estimate TRX transfer fee.
 |-------|------|-------------|
 | `amount` | string | Original amount in TRX |
 | `amountSun` | string | Amount in Sun (1 TRX = 1,000,000 Sun) |
-| `bandwidth.available` | string | Available bandwidth for sender |
+| `bandwidth.available` | string | Most Bandwidth one source can cover (larger of staked and free; only staked for an unactivated recipient). Sources are never combined |
 | `bandwidth.usedBytes` | string | Estimated transaction size in bytes |
 | `bandwidth.priceSunPerByte` | string | Current bandwidth price |
-| `bandwidth.burnSun` | string | TRX burned for bandwidth (if insufficient) |
+| `bandwidth.source` | string | `staked`, `free` or `burn` |
+| `bandwidth.burnSun` | string | TRX burned for bandwidth (if no source covers the transaction) |
+| `signatures.count` | number | Signatures the estimate is for |
+| `signatures.source` | string | `auto` (from the sender's permissions) or `manual` (from the request) |
+| `signatures.required` | number | Fewest signatures the sender's permissions allow for a TRX transfer |
+| `sender.balanceSun` | string | Spendable TRX on the sender address (staked TRX not included) |
+| `sender.totalDebitSun` | string | Amount plus total fee |
+| `sender.sufficientBalance` | boolean | False when the transfer would fail for lack of TRX |
+| `sender.shortfallSun` | string | Missing amount, `"0"` when the balance is enough |
 | `createAccountFeeSun` | string | Fee if recipient account doesn't exist |
+| `multiSignFeeSun` | string | Extra fee for more than one signature |
 | `totalFeeSun` | string | Total fee in Sun |
 | `totalFeeTrx` | number | Total fee in TRX |
 
@@ -220,13 +236,13 @@ Estimate TRX transfer fee.
 
 ## How Fee Estimation Works
 
-1. **Build Transaction**: Creates a TRX transfer transaction with TronWeb to get `raw_data_hex`
-2. **Calculate Size**: Estimates total size as `raw_data bytes + (65 × signatureCount)`
-3. **Get Resources**: Fetches sender's available bandwidth (free + staked)
-4. **Get Chain Params**: Retrieves current bandwidth price and account creation fee
-5. **Calculate Bandwidth Burn**: If bandwidth is insufficient, calculates TRX to burn
-6. **Add Account Fee**: If recipient doesn't exist, adds account creation fee
-7. **Return Total**: Returns total fee breakdown
+1. **Read wallets**: sender account (balance, permissions), sender Bandwidth, recipient account (activated or not), chain parameters
+2. **Signatures**: unless given, the fewest signatures the owner or an active permission (allowed to send TRX) needs
+3. **Build Transaction**: a TRX transfer built with TronWeb (with `Permission_id` when an active permission is used) to get `raw_data_hex`
+4. **Calculate Size**: protobuf size of the signed transaction + 64 bytes (see `src/fee.ts`)
+5. **Bandwidth**: staked, else free, else burn every byte; sources are never combined. An unactivated recipient can't use free Bandwidth (0.1 TRX burn or staked) and adds 1 TRX
+6. **Multi-signature**: +1 TRX when more than one signature
+7. **Balance**: compares amount + total fee with the spendable balance
 
 ## CORS Configuration
 

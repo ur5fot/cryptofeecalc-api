@@ -166,3 +166,27 @@ test('chain parameters: missing value means 0, missing key falls back to mainnet
   assert.equal(params.createNewAccountFee, 1_000_000n)
   assert.equal(params.multiSignFee, 1_000_000n)
 })
+
+test('usable Bandwidth is the larger single source, never the sum', () => {
+  const fee = calculateTrxFee({
+    rawDataHex: rawOf(134),
+    signatureCount: 1,
+    resources: { NetLimit: 150, NetUsed: 0, freeNetLimit: 600, freeNetUsed: 450 },
+    params: MAINNET,
+    recipientExists: true
+  })
+  assert.equal(fee.stakedAvailable, 150n)
+  assert.equal(fee.freeAvailable, 150n)
+  assert.equal(fee.usableAvailable, 150n)
+})
+
+test('for an unactivated recipient only staked Bandwidth counts as usable', () => {
+  const fee = calculateTrxFee({
+    rawDataHex: rawOf(134),
+    signatureCount: 1,
+    resources: { NetLimit: 100, NetUsed: 0, freeNetLimit: 600, freeNetUsed: 0 },
+    params: MAINNET,
+    recipientExists: false
+  })
+  assert.equal(fee.usableAvailable, 100n)
+})
