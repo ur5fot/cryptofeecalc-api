@@ -42,6 +42,8 @@ export interface FeeChainParams {
   createNewAccountBandwidthRate: bigint
   /** getMultiSignFee, charged when there is more than one signature */
   multiSignFee: bigint
+  /** getEnergyFee, sun burned per Energy unit the account can't cover */
+  energyFee: bigint
 }
 
 export interface TrxFeeInput {
@@ -167,6 +169,7 @@ export const readFeeChainParams = (chainParams: Array<{ key: string; value?: num
     createAccountFee: get('getCreateAccountFee', 100_000n),
     createNewAccountFee: get('getCreateNewAccountFeeInSystemContract', 1_000_000n),
     createNewAccountBandwidthRate: get('getCreateNewAccountBandwidthRate', 1n),
-    multiSignFee: get('getMultiSignFee', 1_000_000n)
+    multiSignFee: get('getMultiSignFee', 1_000_000n),
+    energyFee: get('getEnergyFee', 100n)
   }
 }

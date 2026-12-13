@@ -155,7 +155,7 @@ Send feedback from the website form (see [Feedback](#feedback)).
 
 ### POST /api/estimate
 
-Estimate TRX transfer fee.
+Estimate the fee of a TRX or USDT (TRC20) transfer.
 
 **Request:**
 ```json
@@ -172,8 +172,8 @@ Estimate TRX transfer fee.
 | Field | Type | Required | Description |
 |-------|------|----------|-------------|
 | `chain` | string | Yes | Must be `"tron"` |
-| `asset` | string | Yes | Must be `"TRX"` |
-| `amount` | string | Yes | Amount in TRX (e.g., `"100"`) |
+| `asset` | string | Yes | `"TRX"` or `"USDT"` |
+| `amount` | string | Yes | Amount in TRX or USDT (e.g., `"100"`); USDT takes at most 6 decimal places |
 | `from` | string | Yes | Sender TRON address |
 | `to` | string | Yes | Recipient TRON address |
 | `signatureCount` | number | No | Number of signatures (1-10). Leave out to read it from the sender's permissions |
@@ -227,6 +227,36 @@ Estimate TRX transfer fee.
 | `totalFeeSun` | string | Total fee in Sun |
 | `totalFeeTrx` | number | Total fee in TRX |
 
+**USDT (`asset: "USDT"`):** the same fields, plus `token` and `energy`. `amountSun` is `"0"` (no TRX moves), `createAccountFeeSun` is always `"0"` (a TRC20 transfer never activates an address), and `sender.totalDebitSun` is the TRX fee only.
+
+```json
+{
+  "asset": "USDT",
+  "amountSun": "0",
+  "token": {
+    "symbol": "USDT", "contract": "TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t", "decimals": 6,
+    "amountUnits": "100000000", "senderBalanceUnits": "250000000", "recipientBalanceUnits": "0",
+    "recipientHasToken": false, "sufficientBalance": true, "shortfallUnits": "0"
+  },
+  "energy": {
+    "required": "130285", "penalty": "65000", "available": "52023", "fromStake": "52023",
+    "burned": "78262", "priceSunPerEnergy": "100", "burnSun": "7826200"
+  },
+  "bandwidth": { "usedBytes": "345", "source": "free", "burnSun": "0" },
+  "totalFeeSun": "7826200"
+}
+```
+
+| Field | Type | Description |
+|-------|------|-------------|
+| `token.*Units` | string | USDT in its smallest unit (1 USDT = 1,000,000) |
+| `token.recipientHasToken` | boolean | False when the recipient holds no USDT: the transfer then needs about twice the Energy |
+| `token.sufficientBalance` | boolean | False when the sender has less USDT than the amount |
+| `energy.required` | string | Energy the transfer needs (node constant call, dynamic-energy penalty included) |
+| `energy.available` | string | Staked + delegated Energy left on the sender |
+| `energy.fromStake` / `energy.burned` | string | Split of `required`: paid from that Energy, and paid by burning TRX |
+| `energy.burnSun` | string | TRX burned for Energy (`burned` × `priceSunPerEnergy`) |
+
 **Error Response (400):**
 ```json
 {
@@ -243,6 +273,15 @@ Estimate TRX transfer fee.
 5. **Bandwidth**: staked, else free, else burn every byte; sources are never combined. An unactivated recipient can't use free Bandwidth (0.1 TRX burn or staked) and adds 1 TRX
 6. **Multi-signature**: +1 TRX when more than one signature
 7. **Balance**: compares amount + total fee with the spendable balance
+
+For USDT (see `src/trc20.ts`):
+
+1. **Token balances**: `balanceOf` for the sender and the recipient
+2. **Energy**: the transfer run as a constant call (`wallet/triggerconstantcontract`); its `energy_used` includes the dynamic-energy penalty and the extra cost of a recipient with no USDT. With too little USDT the call uses the sender's balance instead (Energy does not depend on the amount)
+3. **Energy payment**: staked + delegated Energy first, the rest burned at `getEnergyFee` sun per unit. Unlike Bandwidth, the two combine
+4. **Bandwidth**: the TriggerSmartContract transaction built locally with `fee_limit` (225 TRX, like TronLink), normal rules, no activation fee
+5. **Signatures**: permissions allowed to call contracts (contract type 31)
+6. **Balance**: USDT against the amount; TRX against the total fee
 
 ## CORS Configuration
 
@@ -283,6 +322,9 @@ Non-secret vars are managed in `wrangler.jsonc` under `env.*.vars`.
 cryptofeecalc-api/
 ├── src/
 │   ├── worker.ts      # Main Cloudflare Worker handler
+│   ├── fee.ts         # Bandwidth and fee math
+│   ├── trc20.ts       # USDT (TRC20) amounts and Energy math
+│   ├── wallet.ts      # Signatures and balance checks
 │   └── types.ts       # TypeScript type definitions
 ├── scripts/
 │   └── sync-types.sh  # Script to sync types to frontend
@@ -296,7 +338,7 @@ cryptofeecalc-api/
 
 ## Limitations
 
-- Only `chain=tron` and `asset=TRX` are supported
+- Only `chain=tron` with `asset=TRX` or `asset=USDT` is supported
 - Multi-signature wallets: actual bandwidth may vary with additional fields
 - For exact fee, use a signed transaction and measure final byte length
 - `signatureCount` is limited to 1-10

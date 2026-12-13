@@ -1,6 +1,7 @@
 export interface EstimateRequest {
     chain: 'tron'
-    asset: 'TRX'
+    /** TRX, or USDT (TRC20, at most 6 decimal places) */
+    asset: 'TRX' | 'USDT'
     amount: string
     from: string
     to: string
@@ -29,7 +30,7 @@ export interface SignatureInfo {
     count: number
     /** auto: read from the sender's permissions; manual: given in the request */
     source: 'auto' | 'manual'
-    /** Fewest signatures the sender's permissions allow for a TRX transfer */
+    /** Fewest signatures the sender's permissions allow for this transfer */
     required: number
     /** 0 = owner permission, 2+ = active permission used for that count */
     permissionId: number
@@ -39,27 +40,67 @@ export interface SignatureInfo {
 export interface SenderInfo {
     /** Spendable TRX on the sender address, in sun (staked TRX not included) */
     balanceSun: string
-    /** Amount plus total fee, in sun */
+    /** TRX amount plus total fee, in sun (only the fee for a USDT transfer) */
     totalDebitSun: string
     sufficientBalance: boolean
     /** Missing sun when the balance is not enough, else "0" */
     shortfallSun: string
 }
 
+/** USDT (TRC20) side of a token transfer; amounts in the token's smallest unit */
+export interface TokenInfo {
+    symbol: 'USDT'
+    contract: string
+    decimals: number
+    amountUnits: string
+    senderBalanceUnits: string
+    recipientBalanceUnits: string
+    /**
+     * False when the recipient holds none of the token: the transfer then
+     * creates its balance and needs about twice the Energy
+     */
+    recipientHasToken: boolean
+    sufficientBalance: boolean
+    /** Missing token units when the balance is not enough, else "0" */
+    shortfallUnits: string
+}
+
+/** Energy of a contract call (USDT transfer) */
+export interface EnergyInfo {
+    /** Energy the transfer needs, dynamic-energy penalty included */
+    required: string
+    /** Part of `required` that is the dynamic-energy penalty */
+    penalty: string
+    /** Staked plus delegated Energy left on the sender now */
+    available: string
+    /** Part of `required` paid from that Energy */
+    fromStake: string
+    /** Part of `required` paid by burning TRX */
+    burned: string
+    priceSunPerEnergy: string
+    burnSun: string
+}
+
 export interface EstimateResponse {
     chain: 'tron'
-    asset: 'TRX'
+    asset: 'TRX' | 'USDT'
     amount: string
+    /** TRX moved, in sun; "0" for a USDT transfer */
     amountSun: string
     from: string
     to: string
     bandwidth: BandwidthInfo
     signatures?: SignatureInfo
     sender?: SenderInfo
+    /** USDT transfers only */
+    token?: TokenInfo
+    /** USDT transfers only */
+    energy?: EnergyInfo
     recipientActivated?: boolean
     createAccountFeeSun: string
     /** Extra fee when the transaction carries more than one signature */
     multiSignFeeSun?: string
+    /** Every TRX burned: Bandwidth, Energy (USDT), activation and multi-signature fees */
     totalFeeSun: string
     totalFeeTrx: number
 }
