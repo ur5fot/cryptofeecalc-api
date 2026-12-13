@@ -2,6 +2,7 @@ import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
 import { rateLimitMiddleware } from './middleware/rateLimit'
 import { calculateTrxFee, readFeeChainParams } from './fee'
+import { checkBalance, detectSignatureRequirement, type SenderAccount } from './wallet'
 import { handleFeedback } from './feedback'
 
 // Configuration
@@ -43,6 +44,8 @@ const initTronWeb = (env: Env) =>
   })
 
 // Validation
+const hasManualSignatureCount = (value: unknown) => value !== undefined && value !== null && value !== ''
+
 const validateEstimateRequest = (body: EstimateRequest) => {
   const { chain, asset, amount, from, to, signatureCount } = body || {}
 
@@ -72,9 +75,9 @@ const validateEstimateRequest = (body: EstimateRequest) => {
     return { valid: false, error: 'Invalid to address.' }
   }
 
-  // Validate signatureCount
-  const sigCount = Number(signatureCount) || 1
-  if (!Number.isInteger(sigCount) || sigCount < 1 || sigCount > MAX_SIGNATURE_COUNT) {
+  // signatureCount is optional: without it the count comes from the sender's permissions
+  const sigCount = Number(signatureCount)
+  if (hasManualSignatureCount(signatureCount) && (!Number.isInteger(sigCount) || sigCount < 1 || sigCount > MAX_SIGNATURE_COUNT)) {
     return {
       valid: false,
       error: `signatureCount must be an integer between 1 and ${MAX_SIGNATURE_COUNT}.`
@@ -84,6 +87,9 @@ const validateEstimateRequest = (body: EstimateRequest) => {
   return { valid: true }
 }
 
+// getAccount returns {} for an address that was never activated
+const accountIsActivated = (account: any) => Boolean(account && (account.address || account.create_time))
+
 // Core estimation logic
 const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
   const validation = validateEstimateRequest(body)
@@ -91,21 +97,36 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
     return { error: validation.error }
   }
 
-  const { amount, from, to, signatureCount = 1 } = body
+  const { amount, from, to, signatureCount } = body
 
   try {
     const amountSun = TronWeb.toSun(amount)
 
-    const [resources, chainParams, toAccount] = await Promise.all([
+    const [resources, chainParams, fromAccount, toAccount] = await Promise.all([
       tronWeb.trx.getAccountResources(from),
       tronWeb.trx.getChainParameters(),
+      tronWeb.trx.getAccount(from),
       tronWeb.trx.getAccount(to)
     ])
 
+    if (!accountIsActivated(fromAccount)) {
+      return { error: 'The sender address is not activated yet: it has never received TRX, so it cannot send.' }
+    }
+
     const params = readFeeChainParams(chainParams)
-    const tx = await tronWeb.transactionBuilder.sendTrx(to, +amountSun, from)
-    const signatures = Math.max(1, Number(signatureCount) || 1)
-    const accountExists = Boolean(toAccount && (toAccount.address || toAccount.create_time))
+    const detected = detectSignatureRequirement(fromAccount as SenderAccount)
+    const manual = hasManualSignatureCount(signatureCount)
+    const signatures = manual ? Number(signatureCount) : detected.count
+
+    // Built locally by TronWeb (no node validation), so it works even when the
+    // balance is too low; Permission_id is set the way a wallet would set it
+    const tx = await tronWeb.transactionBuilder.sendTrx(
+      to,
+      +amountSun,
+      from,
+      detected.permissionId > 0 ? { permissionId: detected.permissionId } : {}
+    )
+    const accountExists = accountIsActivated(toAccount)
 
     const fee = calculateTrxFee({
       rawDataHex: tx.raw_data_hex,
@@ -114,6 +135,7 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       params,
       recipientExists: accountExists
     })
+    const balance = checkBalance((fromAccount as SenderAccount).balance, BigInt(amountSun.toString()), fee.totalFeeSun)
 
     return {
       chain: 'tron',
@@ -123,13 +145,26 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       from,
       to,
       bandwidth: {
-        available: (fee.stakedAvailable + fee.freeAvailable).toString(),
+        available: fee.usableAvailable.toString(),
         stakedAvailable: fee.stakedAvailable.toString(),
         freeAvailable: fee.freeAvailable.toString(),
         usedBytes: fee.bandwidthBytes.toString(),
         priceSunPerByte: params.transactionFee.toString(),
         source: fee.bandwidthSource,
         burnSun: fee.bandwidthBurnSun.toString()
+      },
+      signatures: {
+        count: signatures,
+        source: manual ? 'manual' : 'auto',
+        required: detected.count,
+        permissionId: detected.permissionId,
+        permissionName: detected.permissionName
+      },
+      sender: {
+        balanceSun: balance.balanceSun.toString(),
+        totalDebitSun: balance.totalDebitSun.toString(),
+        sufficientBalance: balance.sufficient,
+        shortfallSun: balance.shortfallSun.toString()
       },
       recipientActivated: accountExists,
       createAccountFeeSun: fee.createAccountFeeSun.toString(),
