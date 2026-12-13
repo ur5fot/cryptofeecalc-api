@@ -73,15 +73,15 @@ A hidden `website` field works as a honeypot: when it is filled, the API answers
 
 Per environment (`dev` / `prod`):
 
-1. Create the D1 database and put its id into `wrangler.jsonc` (`REPLACE_WITH_..._D1_DATABASE_ID`):
-   `npx wrangler d1 create cryptofeecalc-feedback` (prod) / `cryptofeecalc-feedback-dev` (dev).
-2. Apply the migration: `npx wrangler d1 migrations apply cryptofeecalc-feedback --env prod --remote`.
-3. Enable Email Routing on the `cryptofeecalc.com` zone and add + verify the destination address
+1. D1 databases `cryptofeecalc-feedback` (prod) and `cryptofeecalc-feedback-dev` (dev) exist, their ids
+   are in `wrangler.jsonc`, and migration `0001` is applied. New migrations:
+   `npx wrangler d1 migrations apply cryptofeecalc-feedback --env prod --remote`.
+2. Enable Email Routing on the `cryptofeecalc.com` zone and add + verify the destination address
    that should receive feedback (Email Routing → Destination addresses). Sending to verified
    destination addresses is free on every plan.
-4. Create a Turnstile widget for `cryptofeecalc.com` (and `localhost` for local testing).
+3. Create a Turnstile widget for `cryptofeecalc.com` (and `localhost` for local testing).
    The site key goes to the frontend (`NUXT_PUBLIC_TURNSTILE_SITE_KEY`).
-5. Set the secrets:
+4. Set the secrets:
    `npx wrangler secret put TURNSTILE_SECRET --env prod` and
    `npx wrangler secret put FEEDBACK_EMAIL_TO --env prod`.
 

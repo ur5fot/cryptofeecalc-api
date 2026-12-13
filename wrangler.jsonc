@@ -35,13 +35,13 @@
 					"simple": { "limit": 3, "period": 60 }
 				}
 			],
-			// Feedback is stored in D1, not KV. Create the database and put its id here:
+			// Feedback is stored in D1, not KV. Created with:
 			// npx wrangler d1 create cryptofeecalc-feedback-dev
 			"d1_databases": [
 				{
 					"binding": "FEEDBACK_DB",
 					"database_name": "cryptofeecalc-feedback-dev",
-					"database_id": "REPLACE_WITH_DEV_D1_DATABASE_ID",
+					"database_id": "90d65d27-fce9-4c2a-b8d5-62423bd178e4",
 					"migrations_dir": "migrations"
 				}
 			],
@@ -72,13 +72,13 @@
 					"simple": { "limit": 3, "period": 60 }
 				}
 			],
-			// Feedback is stored in D1, not KV. Create the database and put its id here:
+			// Feedback is stored in D1, not KV. Created with:
 			// npx wrangler d1 create cryptofeecalc-feedback
 			"d1_databases": [
 				{
 					"binding": "FEEDBACK_DB",
 					"database_name": "cryptofeecalc-feedback",
-					"database_id": "REPLACE_WITH_PROD_D1_DATABASE_ID",
+					"database_id": "70e4dc20-ddda-4cb5-a256-8543e4dfea2f",
 					"migrations_dir": "migrations"
 				}
 			],
