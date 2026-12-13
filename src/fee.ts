@@ -56,6 +56,12 @@ export interface TrxFeeResult {
   bandwidthBytes: bigint
   stakedAvailable: bigint
   freeAvailable: bigint
+  /**
+   * Most Bandwidth one source can put toward this transfer. Sources are never
+   * combined, so this is the larger of staked and free, or only staked (at
+   * the account-creation rate) when the recipient is not activated.
+   */
+  usableAvailable: bigint
   bandwidthSource: BandwidthSource
   bandwidthBurnSun: bigint
   createAccountFeeSun: bigint
@@ -104,6 +110,11 @@ export const calculateTrxFee = (input: TrxFeeInput): TrxFeeResult => {
     toBigInt(resources.freeNetLimit) - toBigInt(resources.freeNetUsed)
   )
 
+  const rate = params.createNewAccountBandwidthRate > 0n ? params.createNewAccountBandwidthRate : 1n
+  const usableAvailable = recipientExists
+    ? (stakedAvailable > freeAvailable ? stakedAvailable : freeAvailable)
+    : stakedAvailable / rate
+
   let bandwidthSource: BandwidthSource
   let bandwidthBurnSun = 0n
   let createAccountFeeSun = 0n
@@ -118,7 +129,6 @@ export const calculateTrxFee = (input: TrxFeeInput): TrxFeeResult => {
       bandwidthBurnSun = bandwidthBytes * params.transactionFee
     }
   } else {
-    const rate = params.createNewAccountBandwidthRate > 0n ? params.createNewAccountBandwidthRate : 1n
     if (stakedAvailable >= bandwidthBytes * rate) {
       bandwidthSource = 'staked'
     } else {
@@ -135,6 +145,7 @@ export const calculateTrxFee = (input: TrxFeeInput): TrxFeeResult => {
     bandwidthBytes,
     stakedAvailable,
     freeAvailable,
+    usableAvailable,
     bandwidthSource,
     bandwidthBurnSun,
     createAccountFeeSun,
