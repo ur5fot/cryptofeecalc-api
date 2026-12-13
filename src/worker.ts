@@ -2,6 +2,7 @@ import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
 import { rateLimitMiddleware } from './middleware/rateLimit'
 import { calculateTrxFee, readFeeChainParams } from './fee'
+import { handleFeedback } from './feedback'
 
 // Configuration
 const ALLOWED_ORIGINS = [
@@ -150,6 +151,13 @@ const withNoIndex = (response: Response): Response => {
   return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
 }
 
+// Adds CORS headers to a response built elsewhere (for example the rate limiter)
+const withCors = (response: Response, origin: string | null): Response => {
+  const headers = new Headers(response.headers)
+  Object.entries(getCorsHeaders(origin)).forEach(([key, value]) => headers.set(key, value))
+  return new Response(response.body, { status: response.status, headers })
+}
+
 const handleRequest = {
   async handle(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
@@ -205,6 +213,37 @@ const handleRequest = {
         return jsonResponse(result, 200, request)
       } catch (error) {
         console.error('Unexpected error:', error)
+        return jsonResponse({ error: 'Internal server error.' }, 500, request)
+      }
+    }
+
+    // Feedback endpoint (form on cryptofeecalc.com)
+    if (url.pathname === '/api/feedback' && request.method === 'POST') {
+      const rateLimitResult = await rateLimitMiddleware(
+        request,
+        { RATE_LIMITER: env.FEEDBACK_RATE_LIMITER },
+        RATE_LIMIT_PERIOD_SECONDS
+      )
+      if (rateLimitResult.response) {
+        return withCors(rateLimitResult.response, origin)
+      }
+
+      let payload: unknown = null
+      try {
+        payload = await request.json()
+      } catch (error) {
+        return jsonResponse({ error: 'Invalid JSON body.' }, 400, request)
+      }
+
+      try {
+        const result = await handleFeedback(payload, env, {
+          ip: request.headers.get('CF-Connecting-IP'),
+          country: request.headers.get('CF-IPCountry'),
+          userAgent: request.headers.get('User-Agent')
+        })
+        return jsonResponse(result.body, result.status, request)
+      } catch (error) {
+        console.error('Unexpected feedback error:', error)
         return jsonResponse({ error: 'Internal server error.' }, 500, request)
       }
     }
