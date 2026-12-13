@@ -1,6 +1,8 @@
 import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
-import { addRateLimitHeaders, rateLimitMiddleware } from './middleware/rateLimit'
+import { rateLimitMiddleware } from './middleware/rateLimit'
+import { calculateTrxFee, readFeeChainParams } from './fee'
+import { handleFeedback } from './feedback'
 
 // Configuration
 const ALLOWED_ORIGINS = [
@@ -10,9 +12,8 @@ const ALLOWED_ORIGINS = [
 ] as const
 
 const MAX_SIGNATURE_COUNT = 10
-const SIGNATURE_SIZE_BYTES = 65
-const DEFAULT_RATE_LIMIT_PER_MINUTE = 10
-const DEFAULT_RATE_LIMIT_PER_HOUR = 100
+// Must match `simple.period` of the RATE_LIMITER binding in wrangler.jsonc
+const RATE_LIMIT_PERIOD_SECONDS = 60
 
 // Utility functions
 const getOrigin = (request: any) => request.headers.get('Origin')
@@ -40,26 +41,6 @@ const initTronWeb = (env: Env) =>
     fullHost: env.TRON_GRID_ENDPOINT,
     headers: env.TRON_GRID_API_KEY ? { 'TRON-PRO-API-KEY': env.TRON_GRID_API_KEY } : {}
   })
-
-const getParamValue = (params: any[], key: string, fallback: any) => {
-  const match = params.find((param) => param.key === key)
-  return match ? match.value : fallback
-}
-
-const toBigInt = (value: number | string) => {
-  try {
-    return BigInt(value || 0)
-  } catch {
-    return 0n
-  }
-}
-
-const parseRateLimit = (value: string | undefined, fallback: number) => {
-  const parsed = Number.parseInt(value || '', 10)
-  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback
-}
-
-const safeDiff = (value: bigint) => (value < 0n ? 0n : value)
 
 // Validation
 const validateEstimateRequest = (body: EstimateRequest) => {
@@ -121,33 +102,18 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       tronWeb.trx.getAccount(to)
     ])
 
-    const bandwidthPrice = toBigInt(getParamValue(chainParams, 'getTransactionFee', 1000))
-    const createAccountFee = toBigInt(
-      getParamValue(
-        chainParams,
-        'getCreateNewAccountFeeInSystemContract',
-        getParamValue(chainParams, 'getCreateAccountFee', 0)
-      )
-    )
-
+    const params = readFeeChainParams(chainParams)
     const tx = await tronWeb.transactionBuilder.sendTrx(to, +amountSun, from)
-    const rawSize = BigInt(Math.ceil(tx.raw_data_hex.length / 2))
     const signatures = Math.max(1, Number(signatureCount) || 1)
-    const txSize = rawSize + BigInt(SIGNATURE_SIZE_BYTES * signatures)
+    const accountExists = Boolean(toAccount && (toAccount.address || toAccount.create_time))
 
-    const freeLimit = toBigInt(resources.freeNetLimit)
-    const freeUsed = toBigInt(resources.freeNetUsed)
-    const stakedLimit = toBigInt(resources.NetLimit)
-    const stakedUsed = toBigInt(resources.NetUsed)
-    const bandwidthAvailable = safeDiff(freeLimit - freeUsed) + safeDiff(stakedLimit - stakedUsed)
-
-    const bandwidthDeficit = txSize > bandwidthAvailable ? txSize - bandwidthAvailable : 0n
-    const bandwidthBurn = bandwidthDeficit * bandwidthPrice
-
-    const accountExists = toAccount && (toAccount.address || toAccount.create_time)
-    const createAccountBurn = accountExists ? 0n : createAccountFee
-
-    const totalFeeSun = bandwidthBurn + createAccountBurn
+    const fee = calculateTrxFee({
+      rawDataHex: tx.raw_data_hex,
+      signatureCount: signatures,
+      resources,
+      params,
+      recipientExists: accountExists
+    })
 
     return {
       chain: 'tron',
@@ -157,14 +123,19 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
       from,
       to,
       bandwidth: {
-        available: bandwidthAvailable.toString(),
-        usedBytes: txSize.toString(),
-        priceSunPerByte: bandwidthPrice.toString(),
-        burnSun: bandwidthBurn.toString()
+        available: (fee.stakedAvailable + fee.freeAvailable).toString(),
+        stakedAvailable: fee.stakedAvailable.toString(),
+        freeAvailable: fee.freeAvailable.toString(),
+        usedBytes: fee.bandwidthBytes.toString(),
+        priceSunPerByte: params.transactionFee.toString(),
+        source: fee.bandwidthSource,
+        burnSun: fee.bandwidthBurnSun.toString()
       },
-      createAccountFeeSun: createAccountBurn.toString(),
-      totalFeeSun: totalFeeSun.toString(),
-      totalFeeTrx: Number(totalFeeSun) / 1_000_000
+      recipientActivated: accountExists,
+      createAccountFeeSun: fee.createAccountFeeSun.toString(),
+      multiSignFeeSun: fee.multiSignFeeSun.toString(),
+      totalFeeSun: fee.totalFeeSun.toString(),
+      totalFeeTrx: Number(fee.totalFeeSun) / 1_000_000
     }
   } catch (error) {
     // Don't expose internal error details in production
@@ -173,14 +144,24 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
   }
 }
 
-// Main worker handler
-export default {
-  async fetch(request: Request, env: Env): Promise<Response> {
+// The API is not a website: tell search engines not to index any response
+const withNoIndex = (response: Response): Response => {
+  const headers = new Headers(response.headers)
+  headers.set('X-Robots-Tag', 'noindex, nofollow')
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers })
+}
+
+// Adds CORS headers to a response built elsewhere (for example the rate limiter)
+const withCors = (response: Response, origin: string | null): Response => {
+  const headers = new Headers(response.headers)
+  Object.entries(getCorsHeaders(origin)).forEach(([key, value]) => headers.set(key, value))
+  return new Response(response.body, { status: response.status, headers })
+}
+
+const handleRequest = {
+  async handle(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
     const origin = getOrigin(request)
-    let rateLimitHeaders:
-      | { limit: number; remaining: number; resetAt: number }
-      | undefined
 
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
@@ -190,12 +171,15 @@ export default {
       })
     }
 
-    // Rate limiting check (skip for health endpoint)
-    if (url.pathname !== '/health') {
-      const rateLimitResult = await rateLimitMiddleware(request, env, {
-        perMinute: parseRateLimit(env.RATE_LIMIT_PER_MINUTE, DEFAULT_RATE_LIMIT_PER_MINUTE),
-        perHour: parseRateLimit(env.RATE_LIMIT_PER_HOUR, DEFAULT_RATE_LIMIT_PER_HOUR)
-      })
+    // Health check endpoint (also served at the root, so crawlers get 200 instead of 404)
+    if ((url.pathname === '/health' || url.pathname === '/') && request.method === 'GET') {
+      return jsonResponse({ status: 'ok' }, 200, request)
+    }
+
+    // Estimate endpoint
+    if (url.pathname === '/api/estimate' && request.method === 'POST') {
+      // Rate limit only this endpoint, so unknown paths (bots, scanners) cost nothing
+      const rateLimitResult = await rateLimitMiddleware(request, env, RATE_LIMIT_PERIOD_SECONDS)
       if (rateLimitResult.response) {
         // Add CORS headers to rate limit response
         const headers = new Headers(rateLimitResult.response.headers)
@@ -209,33 +193,7 @@ export default {
           headers
         })
       }
-      rateLimitHeaders = rateLimitResult.headers
-    }
 
-    const applyRateLimitHeaders = (response: Response) => {
-      if (!rateLimitHeaders) {
-        return response
-      }
-
-      if (response.status < 200 || response.status >= 300) {
-        return response
-      }
-
-      return addRateLimitHeaders(
-        response,
-        rateLimitHeaders.remaining,
-        rateLimitHeaders.limit,
-        rateLimitHeaders.resetAt
-      )
-    }
-
-    // Health check endpoint
-    if (url.pathname === '/health' && request.method === 'GET') {
-      return applyRateLimitHeaders(jsonResponse({ status: 'ok' }, 200, request))
-    }
-
-    // Estimate endpoint
-    if (url.pathname === '/api/estimate' && request.method === 'POST') {
       let payload = null
 
       try {
@@ -252,14 +210,52 @@ export default {
           return jsonResponse(result, 400, request)
         }
 
-        return applyRateLimitHeaders(jsonResponse(result, 200, request))
+        return jsonResponse(result, 200, request)
       } catch (error) {
         console.error('Unexpected error:', error)
         return jsonResponse({ error: 'Internal server error.' }, 500, request)
       }
     }
 
+    // Feedback endpoint (form on cryptofeecalc.com)
+    if (url.pathname === '/api/feedback' && request.method === 'POST') {
+      const rateLimitResult = await rateLimitMiddleware(
+        request,
+        { RATE_LIMITER: env.FEEDBACK_RATE_LIMITER },
+        RATE_LIMIT_PERIOD_SECONDS
+      )
+      if (rateLimitResult.response) {
+        return withCors(rateLimitResult.response, origin)
+      }
+
+      let payload: unknown = null
+      try {
+        payload = await request.json()
+      } catch (error) {
+        return jsonResponse({ error: 'Invalid JSON body.' }, 400, request)
+      }
+
+      try {
+        const result = await handleFeedback(payload, env, {
+          ip: request.headers.get('CF-Connecting-IP'),
+          country: request.headers.get('CF-IPCountry'),
+          userAgent: request.headers.get('User-Agent')
+        })
+        return jsonResponse(result.body, result.status, request)
+      } catch (error) {
+        console.error('Unexpected feedback error:', error)
+        return jsonResponse({ error: 'Internal server error.' }, 500, request)
+      }
+    }
+
     // 404 for all other routes
     return jsonResponse({ error: 'Not found' }, 404, request)
+  }
+}
+
+// Main worker handler
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    return withNoIndex(await handleRequest.handle(request, env))
   }
 }

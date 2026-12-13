@@ -34,8 +34,9 @@ Then edit `.dev.vars` and add your actual TRON Grid API key.
 | `TRON_GRID_API_KEY` | TronGrid API key (required) | — |
 | `TRON_GRID_ENDPOINT` | TronGrid API endpoint | `https://api.trongrid.io` |
 | `ALLOWED_ORIGINS` | CORS allowed origins (comma separated) | — |
-| `RATE_LIMIT_PER_MINUTE` | Requests per minute per IP | `10` |
-| `RATE_LIMIT_PER_HOUR` | Requests per hour per IP | `100` |
+| `TURNSTILE_SECRET` | Cloudflare Turnstile secret key for the feedback form (secret) | — |
+| `FEEDBACK_EMAIL_TO` | Verified Email Routing destination address that receives feedback (secret) | — |
+| `FEEDBACK_EMAIL_FROM` | Sender address on the Email Routing domain (var in `wrangler.jsonc`) | `feedback@cryptofeecalc.com` |
 
 Notes:
 - `ALLOWED_ORIGINS` is currently hardcoded in `src/worker.ts` (env wiring planned).
@@ -43,15 +44,49 @@ Notes:
 
 ## Rate Limiting
 
-Rate limiting uses KV binding `RATE_LIMIT_KV` with per-minute and per-hour limits.
+Rate limiting uses the built-in Workers Rate Limiting binding `RATE_LIMITER`
+(`ratelimits` in `wrangler.jsonc`), so it costs no KV operations.
 
-Defaults:
-- 10 requests per minute
-- 100 requests per hour
+- Applies to `POST /api/estimate` only; `/health` and unknown paths are not counted.
+- Limit: 10 requests per 60 seconds per client IP (change `simple.limit` / `simple.period`;
+  the period can only be `10` or `60`, and `RATE_LIMIT_PERIOD_SECONDS` in `src/worker.ts` should match).
+- Counts are approximate and kept per Cloudflare location.
+- 429 responses include `Retry-After`.
 
-Responses:
-- 429 includes `X-RateLimit-*` and `Retry-After`.
-- 2xx responses also include `X-RateLimit-*`.
+## Feedback
+
+`POST /api/feedback` takes messages from the form on cryptofeecalc.com.
+
+1. Validates the body (`message` 3–2000 chars, optional `contact` up to 200 chars).
+2. Verifies the Cloudflare Turnstile token server-side (`TURNSTILE_SECRET`).
+3. Saves the message to the D1 table `feedback` (binding `FEEDBACK_DB`, schema in `migrations/`).
+4. Emails it through the `send_email` binding `FEEDBACK_EMAIL` (Cloudflare Email Routing),
+   from `FEEDBACK_EMAIL_FROM` to `FEEDBACK_EMAIL_TO`. When the visitor leaves an email as
+   the contact, it is set as Reply-To.
+
+It answers `200 { "ok": true }` when the message was saved or emailed (either is enough),
+`400` for invalid input, `403` when the spam check fails, `429` over the limit
+(binding `FEEDBACK_RATE_LIMITER`, 3 messages per 60 s per IP) and `503` when Turnstile is not configured.
+A hidden `website` field works as a honeypot: when it is filled, the API answers 200 and stores nothing.
+
+### Setup before the first deploy
+
+Per environment (`dev` / `prod`):
+
+1. D1 databases `cryptofeecalc-feedback` (prod) and `cryptofeecalc-feedback-dev` (dev) exist, their ids
+   are in `wrangler.jsonc`, and migration `0001` is applied. New migrations:
+   `npx wrangler d1 migrations apply cryptofeecalc-feedback --env prod --remote`.
+2. Enable Email Routing on the `cryptofeecalc.com` zone and add + verify the destination address
+   that should receive feedback (Email Routing → Destination addresses). Sending to verified
+   destination addresses is free on every plan.
+3. Create a Turnstile widget for `cryptofeecalc.com` (and `localhost` for local testing).
+   The site key goes to the frontend (`NUXT_PUBLIC_TURNSTILE_SITE_KEY`).
+4. Set the secrets:
+   `npx wrangler secret put TURNSTILE_SECRET --env prod` and
+   `npx wrangler secret put FEEDBACK_EMAIL_TO --env prod`.
+
+For local development, Turnstile's test secret `1x0000000000000000000000000000000AA` always passes,
+and `wrangler dev` simulates the email binding (it logs the message instead of sending it).
 
 ## Scripts
 
@@ -59,6 +94,7 @@ Responses:
 |---------|-------------|
 | `npm run dev` | Start local development server (Wrangler) |
 | `npm run type-check` | Run TypeScript type checking |
+| `npm test` | Run fee calculation tests (Vitest) |
 | `npm run deploy:dev` | Deploy to dev environment |
 | `npm run deploy:prod` | Deploy to production |
 | `npm run sync-types` | Sync types to frontend project |
@@ -96,6 +132,25 @@ Health check endpoint.
 **Response:**
 ```json
 { "status": "ok" }
+```
+
+### POST /api/feedback
+
+Send feedback from the website form (see [Feedback](#feedback)).
+
+**Request:**
+```json
+{
+  "message": "The fee for a new account looks too high",
+  "contact": "me@example.com",
+  "page": "/",
+  "turnstileToken": "<token from the Turnstile widget>"
+}
+```
+
+**Response:**
+```json
+{ "ok": true }
 ```
 
 ### POST /api/estimate
