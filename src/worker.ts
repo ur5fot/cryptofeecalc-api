@@ -1,4 +1,3 @@
-import { TronWeb } from 'tronweb'
 import type { EstimateRequest, EstimateResponse, ErrorResponse, Env } from './types'
 import { rateLimitMiddleware } from './middleware/rateLimit'
 import { calculateTrxFee, readFeeChainParams, toBigInt } from './fee'
@@ -16,9 +15,20 @@ import {
   parseTokenAmount,
   TRANSFER_FUNCTION,
   TRC20_FEE_LIMIT_SUN,
+  TRX_DECIMALS,
   USDT_CONTRACT,
+  USDT_CONTRACT_HEX,
   USDT_DECIMALS
 } from './trc20'
+import {
+  createTronNode,
+  encodeAddress,
+  encodeTransfer,
+  parseAddress,
+  tokenTransferRawData,
+  trxTransferRawData,
+  type TronNode
+} from './tron'
 import { handleFeedback } from './feedback'
 import { handleMcp, MCP_PATH } from './mcp'
 
@@ -30,6 +40,8 @@ const ALLOWED_ORIGINS = [
 ] as const
 
 const MAX_SIGNATURE_COUNT = 10
+/** Transaction amounts are int64 */
+const MAX_INT64 = 2n ** 63n - 1n
 const SUPPORTED_ASSETS = ['TRX', 'USDT']
 // Must match `simple.period` of the RATE_LIMITER binding in wrangler.jsonc
 const RATE_LIMIT_PERIOD_SECONDS = 60
@@ -55,16 +67,14 @@ const jsonResponse = (data: any, status = 200, request: Request | null = null) =
   return new Response(JSON.stringify(data), { status, headers })
 }
 
-const initTronWeb = (env: Env) =>
-  new TronWeb({
-    fullHost: env.TRON_GRID_ENDPOINT,
-    headers: env.TRON_GRID_API_KEY ? { 'TRON-PRO-API-KEY': env.TRON_GRID_API_KEY } : {}
-  })
+const initTronNode = (env: Env) => createTronNode(env.TRON_GRID_ENDPOINT, env.TRON_GRID_API_KEY)
 
 // Validation
 const hasManualSignatureCount = (value: unknown) => value !== undefined && value !== null && value !== ''
 
-const validateEstimateRequest = (body: EstimateRequest) => {
+type Validation = { valid: false; error: string } | { valid: true; fromHex: string; toHex: string }
+
+const validateEstimateRequest = async (body: EstimateRequest): Promise<Validation> => {
   const { chain, asset, amount, from, to, signatureCount } = body || {}
 
   if (!chain || chain.toLowerCase() !== 'tron') {
@@ -89,11 +99,12 @@ const validateEstimateRequest = (body: EstimateRequest) => {
   }
 
   // Validate TRON addresses
-  if (!TronWeb.isAddress(from)) {
+  const [fromHex, toHex] = await Promise.all([parseAddress(from), parseAddress(to)])
+  if (!fromHex) {
     return { valid: false, error: 'Invalid from address.' }
   }
 
-  if (!TronWeb.isAddress(to)) {
+  if (!toHex) {
     return { valid: false, error: 'Invalid to address.' }
   }
 
@@ -106,7 +117,7 @@ const validateEstimateRequest = (body: EstimateRequest) => {
     }
   }
 
-  return { valid: true }
+  return { valid: true, fromHex, toHex }
 }
 
 // getAccount returns {} for an address that was never activated
@@ -125,55 +136,59 @@ const signatureInfo = (
 })
 
 // Core estimation logic
-const estimateFee = async (tronWeb: TronWeb, body: any) => {
-  const validation = validateEstimateRequest(body)
+interface HexAddresses {
+  fromHex: string
+  toHex: string
+}
+
+const estimateFee = async (node: TronNode, body: any) => {
+  const validation = await validateEstimateRequest(body)
   if (!validation.valid) {
     return { error: validation.error }
   }
 
-  return String(body.asset).toUpperCase() === 'USDT' ? estimateUsdtFee(tronWeb, body) : estimateTrxFee(tronWeb, body)
+  return String(body.asset).toUpperCase() === 'USDT' ? estimateUsdtFee(node, body, validation) : estimateTrxFee(node, body, validation)
 }
 
-const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
+const estimateTrxFee = async (node: TronNode, body: any, { fromHex, toHex }: HexAddresses) => {
   const { amount, from, to, signatureCount } = body
 
   try {
-    const amountSun = TronWeb.toSun(amount)
+    // Zeros at the end do not count as extra decimal places: 1.0000000 is 1 TRX
+    const amountSun = parseTokenAmount(String(amount).replace(/(\.\d*?)0+$/, '$1'), TRX_DECIMALS)
 
     const [resources, chainParams, fromAccount, toAccount] = await Promise.all([
-      tronWeb.trx.getAccountResources(from),
-      tronWeb.trx.getChainParameters(),
-      tronWeb.trx.getAccount(from),
-      tronWeb.trx.getAccount(to)
+      node.getAccountResources(fromHex),
+      node.getChainParameters(),
+      node.getAccount(fromHex),
+      node.getAccount(toHex)
     ])
 
     if (!accountIsActivated(fromAccount)) {
       return { error: 'The sender address is not activated yet: it has never received TRX, so it cannot send.' }
     }
+    if (!amountSun) throw new Error('TRX amount has more than 6 decimal places')
+    if (amountSun > MAX_INT64) throw new Error('TRX amount does not fit in a transaction')
+    if (fromHex === toHex) throw new Error('Cannot transfer TRX to the same address')
 
     const params = readFeeChainParams(chainParams)
     const detected = detectSignatureRequirement(fromAccount as SenderAccount)
     const manual = hasManualSignatureCount(signatureCount)
     const signatures = manual ? Number(signatureCount) : detected.count
 
-    // Built locally by TronWeb (no node validation), so it works even when the
-    // balance is too low; Permission_id is set the way a wallet would set it
-    const tx = await tronWeb.transactionBuilder.sendTrx(
-      to,
-      +amountSun,
-      from,
-      detected.permissionId > 0 ? { permissionId: detected.permissionId } : {}
-    )
+    // Built locally (no node validation), so it works even when the balance is
+    // too low; Permission_id is set the way a wallet would set it
+    const rawDataHex = trxTransferRawData({ from: fromHex, to: toHex, amountSun, permissionId: detected.permissionId })
     const accountExists = accountIsActivated(toAccount)
 
     const fee = calculateTrxFee({
-      rawDataHex: tx.raw_data_hex,
+      rawDataHex,
       signatureCount: signatures,
       resources,
       params,
       recipientExists: accountExists
     })
-    const balance = checkBalance((fromAccount as SenderAccount).balance, BigInt(amountSun.toString()), fee.totalFeeSun)
+    const balance = checkBalance((fromAccount as SenderAccount).balance, amountSun, fee.totalFeeSun)
 
     return {
       chain: 'tron',
@@ -212,28 +227,27 @@ const estimateTrxFee = async (tronWeb: TronWeb, body: any) => {
 }
 
 /** balanceOf(address) on the USDT contract, in the token's smallest units. */
-const readUsdtBalance = async (tronWeb: TronWeb, address: string, caller: string): Promise<bigint> => {
-  const res: any = await tronWeb.transactionBuilder.triggerConstantContract(
-    USDT_CONTRACT,
-    BALANCE_OF_FUNCTION,
-    {},
-    [{ type: 'address', value: address }],
-    caller
-  )
+const readUsdtBalance = async (node: TronNode, address: string, caller: string): Promise<bigint> => {
+  const res = await node.callConstant({
+    contract: USDT_CONTRACT_HEX,
+    caller,
+    selector: BALANCE_OF_FUNCTION,
+    parameter: encodeAddress(address)
+  })
   return decodeUint256(res?.constant_result?.[0])
 }
 
-const estimateUsdtFee = async (tronWeb: TronWeb, body: any) => {
+const estimateUsdtFee = async (node: TronNode, body: any, { fromHex, toHex }: HexAddresses) => {
   const { amount, from, to, signatureCount } = body
 
   try {
     const amountUnits = parseTokenAmount(String(amount), USDT_DECIMALS) as bigint
 
     const [resources, chainParams, fromAccount, toAccount] = await Promise.all([
-      tronWeb.trx.getAccountResources(from),
-      tronWeb.trx.getChainParameters(),
-      tronWeb.trx.getAccount(from),
-      tronWeb.trx.getAccount(to)
+      node.getAccountResources(fromHex),
+      node.getChainParameters(),
+      node.getAccount(fromHex),
+      node.getAccount(toHex)
     ])
 
     if (!accountIsActivated(fromAccount)) {
@@ -241,8 +255,8 @@ const estimateUsdtFee = async (tronWeb: TronWeb, body: any) => {
     }
 
     const [senderTokens, recipientTokens] = await Promise.all([
-      readUsdtBalance(tronWeb, from, from),
-      readUsdtBalance(tronWeb, to, from)
+      readUsdtBalance(node, fromHex, fromHex),
+      readUsdtBalance(node, toHex, fromHex)
     ])
 
     if (senderTokens === 0n) {
@@ -257,13 +271,12 @@ const estimateUsdtFee = async (tronWeb: TronWeb, body: any) => {
     const simulatedUnits = token.sufficient ? amountUnits : senderTokens
     let simulation: any
     try {
-      simulation = await tronWeb.transactionBuilder.triggerConstantContract(
-        USDT_CONTRACT,
-        TRANSFER_FUNCTION,
-        {},
-        [{ type: 'address', value: to }, { type: 'uint256', value: simulatedUnits.toString() }],
-        from
-      )
+      simulation = await node.callConstant({
+        contract: USDT_CONTRACT_HEX,
+        caller: fromHex,
+        selector: TRANSFER_FUNCTION,
+        parameter: encodeTransfer(toHex, simulatedUnits)
+      })
     } catch (error) {
       console.error('USDT transfer simulation failed:', error)
       return { error: 'The USDT contract would reject this transfer, so it cannot be sent.' }
@@ -279,22 +292,19 @@ const estimateUsdtFee = async (tronWeb: TronWeb, body: any) => {
 
     // Built locally the way a wallet builds it (fee_limit and Permission_id
     // included), for its exact size; nothing is sent to the node
-    const built: any = await tronWeb.transactionBuilder.triggerSmartContract(
-      USDT_CONTRACT,
-      TRANSFER_FUNCTION,
-      {
-        feeLimit: TRC20_FEE_LIMIT_SUN,
-        txLocal: true,
-        ...(detected.permissionId > 0 ? { permissionId: detected.permissionId } : {})
-      },
-      [{ type: 'address', value: to }, { type: 'uint256', value: amountUnits.toString() }],
-      from
-    )
+    const rawDataHex = tokenTransferRawData({
+      from: fromHex,
+      to: toHex,
+      contract: USDT_CONTRACT_HEX,
+      amount: amountUnits,
+      permissionId: detected.permissionId,
+      feeLimitSun: TRC20_FEE_LIMIT_SUN
+    })
 
     // A TRC20 transfer never creates a TRON account, so the normal Bandwidth
     // rules apply even when the recipient address is not activated
     const bandwidth = calculateTrxFee({
-      rawDataHex: built.transaction.raw_data_hex,
+      rawDataHex,
       signatureCount: signatures,
       resources,
       params,
@@ -386,7 +396,7 @@ const handleRequest = {
 
     // MCP endpoint for AI agents; it has its own Origin and CORS rules, and rate limits per tool call
     if (url.pathname === MCP_PATH) {
-      return handleMcp(request, env, (body) => estimateFee(initTronWeb(env), body) as Promise<EstimateResponse | ErrorResponse>)
+      return handleMcp(request, env, (body) => estimateFee(initTronNode(env), body) as Promise<EstimateResponse | ErrorResponse>)
     }
 
     // Handle CORS preflight
@@ -429,8 +439,7 @@ const handleRequest = {
       }
 
       try {
-        const tronWeb = initTronWeb(env)
-        const result: any = await estimateFee(tronWeb, payload)
+        const result: any = await estimateFee(initTronNode(env), payload as any)
 
         if (result.error) {
           return jsonResponse(result, 400, request)

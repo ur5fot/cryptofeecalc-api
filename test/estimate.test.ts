@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { Trx } from 'tronweb'
 import worker from '../src/worker'
+import { mockTronNode } from './helpers/tronNode'
 
 const FROM = 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
 const TO = 'TLsV52sRDL79HXGGm9yzwKibb6BeruhUzy'
@@ -10,14 +10,6 @@ const env = {
   TRON_GRID_ENDPOINT: 'https://api.trongrid.io',
   RATE_LIMITER: { limit: async () => ({ success: true }) }
 } as any
-
-const CHAIN_PARAMS = [
-  { key: 'getTransactionFee', value: 1000 },
-  { key: 'getCreateAccountFee', value: 100000 },
-  { key: 'getCreateNewAccountFeeInSystemContract', value: 1000000 },
-  { key: 'getCreateNewAccountBandwidthRate', value: 1 },
-  { key: 'getMultiSignFee', value: 1000000 }
-]
 
 const singleSigAccount = (balance: number) => ({
   address: '41aa',
@@ -48,17 +40,8 @@ const multiSigAccount = (balance: number) => ({
   ]
 })
 
-const mockChain = (accounts: Record<string, unknown>) => {
-  vi.spyOn(Trx.prototype, 'getAccount').mockImplementation(async (address: any) => (accounts[address] ?? {}) as any)
-  vi.spyOn(Trx.prototype, 'getAccountResources').mockResolvedValue({ freeNetLimit: 600, freeNetUsed: 600 } as any)
-  vi.spyOn(Trx.prototype, 'getChainParameters').mockResolvedValue(CHAIN_PARAMS as any)
-  vi.spyOn(Trx.prototype, 'getCurrentRefBlockParams').mockResolvedValue({
-    ref_block_bytes: 'c3a1',
-    ref_block_hash: '6d2b4f6e9a1c0b77',
-    expiration: 1765548000000,
-    timestamp: 1765547940000
-  } as any)
-}
+const mockChain = (accounts: Record<string, unknown>, resources: Record<string, number> = { freeNetLimit: 600, freeNetUsed: 600 }) =>
+  mockTronNode({ accounts, resources })
 
 const estimate = async (body: Record<string, unknown>) => {
   const res = await worker.fetch(
@@ -113,12 +96,10 @@ describe('POST /api/estimate with wallet state', () => {
   })
 
   it('reports usable Bandwidth as one source, not staked plus free', async () => {
-    mockChain({ [FROM]: singleSigAccount(500_000_000), [TO]: { address: '41bb', create_time: 1 } })
-    vi.spyOn(Trx.prototype, 'getAccountResources').mockResolvedValue({
-      NetLimit: 150,
-      freeNetLimit: 600,
-      freeNetUsed: 450
-    } as any)
+    mockChain(
+      { [FROM]: singleSigAccount(500_000_000), [TO]: { address: '41bb', create_time: 1 } },
+      { NetLimit: 150, freeNetLimit: 600, freeNetUsed: 450 }
+    )
     const { data } = await estimate({ amount: '1' })
     expect(data.bandwidth.available).toBe('150')
     expect(data.bandwidth.source).toBe('burn')
@@ -135,5 +116,34 @@ describe('POST /api/estimate with wallet state', () => {
     mockChain({})
     const { status } = await estimate({ amount: '1', signatureCount: 11 })
     expect(status).toBe(400)
+  })
+  it('accepts zeros at the end of the amount, but not a seventh decimal place', async () => {
+    mockChain({ [FROM]: singleSigAccount(500_000_000), [TO]: { address: '41bb', create_time: 1 } })
+    expect((await estimate({ amount: '1.50000000' })).data.amountSun).toBe('1500000')
+    expect((await estimate({ amount: '1.0000001' })).status).toBe(400)
+  })
+
+  it('refuses a transfer to the same address and an impossible amount', async () => {
+    mockChain({ [FROM]: singleSigAccount(500_000_000) })
+    expect((await estimate({ amount: '1', to: FROM })).status).toBe(400)
+    expect((await estimate({ amount: '9300000000000' })).status).toBe(400)
+  })
+
+  it('answers with an error when the TRON node fails', async () => {
+    mockTronNode({ status: 503 })
+    const { status, data } = await estimate({ amount: '1' })
+    expect(status).toBe(400)
+    expect(data.error).toMatch(/Failed to estimate fee/)
+  })
+
+  it('asks the node only for what it needs', async () => {
+    const requests = mockChain({ [FROM]: singleSigAccount(500_000_000), [TO]: { address: '41bb', create_time: 1 } })
+    await estimate({ amount: '1' })
+    expect(requests.map(({ path }) => path).sort()).toEqual([
+      '/wallet/getaccountresource',
+      '/wallet/getchainparameters',
+      '/walletsolidity/getaccount',
+      '/walletsolidity/getaccount'
+    ])
   })
 })
