@@ -9,6 +9,8 @@
 - `src/worker.ts` — маршруты, CORS, rate limit, основная логика.
 - `src/middleware/rateLimit.ts` — лимит запросов через встроенный Rate Limiting binding (без KV).
 - `src/feedback.ts` — форма обратной связи: валидация, Turnstile, запись в D1, отправка письма.
+- `src/mcp.ts` — MCP-сервер для ИИ-агентов (`/mcp`), один инструмент только для чтения; считает тот же `estimateFee`.
+- `src/explain.ts` — объяснение расчёта словами для MCP, без своей математики.
 - `migrations/` — схема D1 (таблица `feedback`).
 - `src/types.ts` — типы API и Env.
 - `wrangler.jsonc` — окружения, vars, rate limit binding.
@@ -21,12 +23,14 @@
 - Email binding: `FEEDBACK_EMAIL` (`send_email`, Cloudflare Email Routing, получатель — верифицированный адрес).
 - Rate limit binding: `FEEDBACK_RATE_LIMITER` (3 запроса / 60 с на IP, только `POST /api/feedback`).
 - Rate limit binding: `RATE_LIMITER` (`ratelimits`, 10 запросов / 60 с на IP, только `POST /api/estimate`).
+- Rate limit bindings: `MCP_RATE_LIMITER` (10 вызовов инструмента / 60 с на IP) и `MCP_TOTAL_RATE_LIMITER` (30 / 60 с на всех MCP-клиентов).
 - Для прод‑деплоя использовать `wrangler deploy --env prod`, чтобы применялись `env.prod.vars`.
 
 ## Эндпоинты
 - `GET /health` → `{ "status": "ok" }`
 - `POST /api/estimate` → расчет комиссии
 - `POST /api/feedback` → отзыв с сайта (Turnstile → D1 → письмо)
+- `POST /mcp` → MCP (Streamable HTTP, без сессий), инструмент `estimate_tron_transfer_fee`
 
 ## Скрипты
 - `npm run dev` — локальный сервер (wrangler dev).

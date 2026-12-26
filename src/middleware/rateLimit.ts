@@ -17,7 +17,7 @@ interface RateLimitResult {
 /**
  * Get client IP address from request
  */
-function getClientIP(request: Request): string {
+export function getClientIP(request: Request): string {
   // Cloudflare provides the real IP in CF-Connecting-IP header
   return request.headers.get('CF-Connecting-IP') ||
          request.headers.get('X-Forwarded-For')?.split(',')[0] ||

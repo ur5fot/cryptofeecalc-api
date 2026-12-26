@@ -20,6 +20,7 @@ import {
   USDT_DECIMALS
 } from './trc20'
 import { handleFeedback } from './feedback'
+import { handleMcp, MCP_PATH } from './mcp'
 
 // Configuration
 const ALLOWED_ORIGINS = [
@@ -382,6 +383,11 @@ const handleRequest = {
   async handle(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url)
     const origin = getOrigin(request)
+
+    // MCP endpoint for AI agents; it has its own Origin and CORS rules, and rate limits per tool call
+    if (url.pathname === MCP_PATH) {
+      return handleMcp(request, env, (body) => estimateFee(initTronWeb(env), body) as Promise<EstimateResponse | ErrorResponse>)
+    }
 
     // Handle CORS preflight
     if (request.method === 'OPTIONS') {
