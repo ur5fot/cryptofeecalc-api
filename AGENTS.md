@@ -3,10 +3,11 @@
 ## Обзор
 - REST API для оценки комиссии TRON (TRX).
 - Платформа: Cloudflare Workers, TypeScript.
-- Интеграция: TRON Grid API через TronWeb.
+- Интеграция: TRON Grid API напрямую через `fetch` (`src/tron.ts`). TronWeb не возвращать: он не укладывается в 10 мс CPU бесплатного тарифа.
 
 ## Ключевые файлы
 - `src/worker.ts` — маршруты, CORS, rate limit, основная логика.
+- `src/tron.ts` — адреса, байты транзакций (сверены с TronWeb 6.1.1) и запросы к узлу.
 - `src/middleware/rateLimit.ts` — лимит запросов через встроенный Rate Limiting binding (без KV).
 - `src/feedback.ts` — форма обратной связи: валидация, Turnstile, запись в D1, отправка письма.
 - `src/mcp.ts` — MCP-сервер для ИИ-агентов (`/mcp`), один инструмент только для чтения; считает тот же `estimateFee`.

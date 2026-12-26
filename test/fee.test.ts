@@ -1,15 +1,10 @@
 import { test } from 'vitest'
 import assert from 'node:assert/strict'
-import { createRequire } from 'node:module'
 import {
   calculateTrxFee,
-  estimateBandwidthBytes,
   readFeeChainParams,
   type FeeChainParams
 } from '../src/fee'
-
-const require = createRequire(import.meta.url)
-const { TronWeb, utils } = require('tronweb')
 
 // Mainnet values from wallet/getchainparameters
 const MAINNET: FeeChainParams = {
@@ -19,60 +14,6 @@ const MAINNET: FeeChainParams = {
   createNewAccountBandwidthRate: 1n,
   multiSignFee: 1_000_000n
 }
-
-const FROM = 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
-const TO = 'TLsV52sRDL79HXGGm9yzwKibb6BeruhUzy'
-
-/** A TransferContract transaction shaped like the one a node returns for sendTrx. */
-const buildTransferTx = (amountSun: number) => {
-  const tx = {
-    visible: false,
-    raw_data: {
-      contract: [
-        {
-          parameter: {
-            value: {
-              amount: amountSun,
-              owner_address: TronWeb.address.toHex(FROM),
-              to_address: TronWeb.address.toHex(TO)
-            },
-            type_url: 'type.googleapis.com/protocol.TransferContract'
-          },
-          type: 'TransferContract'
-        }
-      ],
-      ref_block_bytes: 'c3a1',
-      ref_block_hash: '6d2b4f6e9a1c0b77',
-      expiration: 1765548000000,
-      timestamp: 1765547940000
-    }
-  }
-  const pb = utils.transaction.txJsonToPb(tx)
-  return { pb, rawDataHex: utils.transaction.txPbToRawDataHex(pb) as string }
-}
-
-test('bandwidth matches the protobuf size of the signed transaction plus 64 bytes', () => {
-  for (const amountSun of [1, 100_000_000, 99_000_000_000_000]) {
-    for (const signatures of [1, 2, 5]) {
-      const { pb, rawDataHex } = buildTransferTx(amountSun)
-      for (let i = 0; i < signatures; i++) {
-        pb.addSignature(new Uint8Array(65).fill(i + 1))
-      }
-      const expected = BigInt(pb.serializeBinary().length) + 64n
-      assert.equal(
-        estimateBandwidthBytes(rawDataHex, signatures),
-        expected,
-        `amount ${amountSun}, ${signatures} signature(s)`
-      )
-    }
-  }
-})
-
-test('a single-signature TRX transfer needs roughly 265-270 Bandwidth', () => {
-  const { rawDataHex } = buildTransferTx(100_000_000)
-  const bytes = Number(estimateBandwidthBytes(rawDataHex, 1))
-  assert.ok(bytes >= 260 && bytes <= 275, `got ${bytes}`)
-})
 
 const rawOf = (bytes: number) => 'ab'.repeat(bytes)
 
