@@ -147,6 +147,10 @@ export interface Env {
     RATE_LIMITER: RateLimit
     /** Stricter limit for POST /api/feedback */
     FEEDBACK_RATE_LIMITER?: RateLimit
+    /** MCP tool calls, per client IP */
+    MCP_RATE_LIMITER?: RateLimit
+    /** MCP tool calls, all clients together (per Cloudflare location) */
+    MCP_TOTAL_RATE_LIMITER?: RateLimit
     /** D1 database with the `feedback` table */
     FEEDBACK_DB?: D1Database
     /** `send_email` binding (Email Routing) */

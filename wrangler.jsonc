@@ -33,6 +33,19 @@
 					"name": "FEEDBACK_RATE_LIMITER",
 					"namespace_id": "1004",
 					"simple": { "limit": 3, "period": 60 }
+				},
+				// MCP tool calls: 10 per 60 s per client IP...
+				{
+					"name": "MCP_RATE_LIMITER",
+					"namespace_id": "1006",
+					"simple": { "limit": 10, "period": 60 }
+				},
+				// ...and 30 per 60 s for all MCP clients together, so agents are slowed down
+				// before they eat into the TronGrid quota that the website shares.
+				{
+					"name": "MCP_TOTAL_RATE_LIMITER",
+					"namespace_id": "1008",
+					"simple": { "limit": 30, "period": 60 }
 				}
 			],
 			// Feedback is stored in D1, not KV. Created with:
@@ -70,6 +83,19 @@
 					"name": "FEEDBACK_RATE_LIMITER",
 					"namespace_id": "1003",
 					"simple": { "limit": 3, "period": 60 }
+				},
+				// MCP tool calls: 10 per 60 s per client IP...
+				{
+					"name": "MCP_RATE_LIMITER",
+					"namespace_id": "1005",
+					"simple": { "limit": 10, "period": 60 }
+				},
+				// ...and 30 per 60 s for all MCP clients together, so agents are slowed down
+				// before they eat into the TronGrid quota that the website shares.
+				{
+					"name": "MCP_TOTAL_RATE_LIMITER",
+					"namespace_id": "1007",
+					"simple": { "limit": 30, "period": 60 }
 				}
 			],
 			// Feedback is stored in D1, not KV. Created with:
