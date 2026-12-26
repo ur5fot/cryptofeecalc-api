@@ -52,6 +52,62 @@ Rate limiting uses the built-in Workers Rate Limiting binding `RATE_LIMITER`
   the period can only be `10` or `60`, and `RATE_LIMIT_PERIOD_SECONDS` in `src/worker.ts` should match).
 - Counts are approximate and kept per Cloudflare location.
 - 429 responses include `Retry-After`.
+- MCP tool calls have their own limits, see [MCP server](#mcp-server-for-ai-agents).
+
+## MCP server (for AI agents)
+
+`POST /mcp` is a remote [MCP](https://modelcontextprotocol.io) server in the same Worker. An agent
+asks what a TRX or USDT (TRC20) transfer will cost and gets the fee and the reasons for it.
+
+- One tool, `estimate_tron_transfer_fee`: `asset` (`TRX` / `USDT`), `amount`, `from`, `to`, optional `signatureCount`.
+  It runs the same estimator as `POST /api/estimate` (`src/worker.ts`); `src/explain.ts` only words the result.
+- Read-only: public addresses in, numbers out. No keys, no signing, no broadcasting, nothing stored.
+- Stateless Streamable HTTP through the official SDK (`@modelcontextprotocol/server`): protocol 2026-07-28,
+  and 2025 clients without sessions. No Durable Objects. `GET /mcp` answers 405, as the spec asks.
+- The permission name of an account is free text written on chain, so it is left out of the answer:
+  an agent could take it for an instruction.
+
+### Connect
+
+After `npm run deploy:prod` the address is `https://api.cryptofeecalc.com/mcp`, with no key or sign-in.
+
+```bash
+claude mcp add --transport http cryptofeecalc https://api.cryptofeecalc.com/mcp
+```
+
+Cursor (`~/.cursor/mcp.json`):
+
+```json
+{ "mcpServers": { "cryptofeecalc": { "url": "https://api.cryptofeecalc.com/mcp" } } }
+```
+
+Other clients: add a remote (Streamable HTTP) server with the same address.
+Locally, `npm run dev` serves it at `http://localhost:8787/mcp`.
+
+### Answer
+
+The text the model reads, for 100 USDT from a wallet that needs two signatures:
+
+```
+Sending 100 USDT costs 2.2262 TRX in network fees.
+
+- Energy: 1.2262 TRX. The transfer needs 64285 Energy, the sender's staked or delegated Energy covers 52023, and the other 12262 is paid by burning TRX at 100 sun each.
+- Bandwidth: 0 TRX. The transaction takes 412 Bandwidth, covered by the sender's free daily Bandwidth.
+- Multi-signature: 1 TRX. The transaction carries 2 signatures, as the sender's permissions require; more than one adds a fixed fee.
+```
+
+`structuredContent` holds `totalFeeTrx`, `canSend`, `reasons`, `warnings` and `estimate` (the `/api/estimate` response).
+Invalid input and limits come back as a tool result with `isError: true`, so the agent can read why.
+
+### Abuse protection
+
+- `MCP_RATE_LIMITER`: 10 tool calls per 60 s per client IP. `MCP_TOTAL_RATE_LIMITER`: 30 per 60 s for all MCP clients together.
+  Both are Rate Limiting bindings, so they use no KV. Connecting and listing tools are not counted: they never reach TronGrid.
+- What they do not do: counts are approximate and separate in every Cloudflare location, so traffic from many
+  locations can pass more. One estimate makes 5 (TRX) or 8 (USDT) TronGrid requests on the same key as the website, so
+  steady heavy use can still use up the daily TronGrid allowance. Cloud agents share IPs, so their users share the 10 calls.
+- Bodies over 64 KB get 413. A browser `Origin` other than cryptofeecalc.com or localhost gets 403.
+- To switch it off, remove the `MCP_PATH` branch in `src/worker.ts` and deploy.
 
 ## Feedback
 
@@ -94,7 +150,7 @@ and `wrangler dev` simulates the email binding (it logs the message instead of s
 |---------|-------------|
 | `npm run dev` | Start local development server (Wrangler) |
 | `npm run type-check` | Run TypeScript type checking |
-| `npm test` | Run fee calculation tests (Vitest) |
+| `npm test` | Run all tests (Vitest), including the MCP endpoint with a real MCP client |
 | `npm run deploy:dev` | Deploy to dev environment |
 | `npm run deploy:prod` | Deploy to production |
 | `npm run sync-types` | Sync types to frontend project |
@@ -290,6 +346,9 @@ Allowed origins:
 - `https://www.cryptofeecalc.com`
 - `http://localhost:3000` (development)
 
+CORS only tells browsers what to do; the API does not refuse requests from other clients.
+`/mcp` has its own rules, see [MCP server](#mcp-server-for-ai-agents).
+
 ## Deployment
 
 ### Dev Environment
@@ -325,6 +384,8 @@ cryptofeecalc-api/
 │   ├── fee.ts         # Bandwidth and fee math
 │   ├── trc20.ts       # USDT (TRC20) amounts and Energy math
 │   ├── wallet.ts      # Signatures and balance checks
+│   ├── mcp.ts         # MCP endpoint for AI agents (/mcp)
+│   ├── explain.ts     # Estimate in plain English, for the MCP tool
 │   └── types.ts       # TypeScript type definitions
 ├── scripts/
 │   └── sync-types.sh  # Script to sync types to frontend
