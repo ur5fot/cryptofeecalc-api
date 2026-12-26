@@ -6,7 +6,7 @@ TRON fee estimation API built with Cloudflare Workers and TypeScript.
 
 - **Runtime**: Cloudflare Workers (Edge)
 - **Language**: TypeScript
-- **Blockchain**: TronWeb ^6.1.1
+- **Blockchain**: TronGrid HTTP API, called directly (`src/tron.ts`, no TronWeb)
 - **Package Manager**: npm
 
 ## Setup
@@ -15,7 +15,7 @@ TRON fee estimation API built with Cloudflare Workers and TypeScript.
 npm install
 ```
 
-Note: Wrangler v4 requires Node.js 20+.
+Note: the Wrangler version in the lockfile requires Node.js 22.19+.
 
 ### Environment Variables
 
@@ -104,7 +104,7 @@ Invalid input and limits come back as a tool result with `isError: true`, so the
 - `MCP_RATE_LIMITER`: 10 tool calls per 60 s per client IP. `MCP_TOTAL_RATE_LIMITER`: 30 per 60 s for all MCP clients together.
   Both are Rate Limiting bindings, so they use no KV. Connecting and listing tools are not counted: they never reach TronGrid.
 - What they do not do: counts are approximate and separate in every Cloudflare location, so traffic from many
-  locations can pass more. One estimate makes 5 (TRX) or 8 (USDT) TronGrid requests on the same key as the website, so
+  locations can pass more. One estimate makes 4 (TRX) or 7 (USDT) TronGrid requests on the same key as the website, so
   steady heavy use can still use up the daily TronGrid allowance. Cloud agents share IPs, so their users share the 10 calls.
 - Bodies over 64 KB get 413. A browser `Origin` other than cryptofeecalc.com or localhost gets 403.
 - To switch it off, remove the `MCP_PATH` branch in `src/worker.ts` and deploy.
@@ -324,7 +324,7 @@ Estimate the fee of a TRX or USDT (TRC20) transfer.
 
 1. **Read wallets**: sender account (balance, permissions), sender Bandwidth, recipient account (activated or not), chain parameters
 2. **Signatures**: unless given, the fewest signatures the owner or an active permission (allowed to send TRX) needs
-3. **Build Transaction**: a TRX transfer built with TronWeb (with `Permission_id` when an active permission is used) to get `raw_data_hex`
+3. **Build Transaction**: the bytes of a TRX transfer (`raw_data`, with `Permission_id` when an active permission is used), encoded in `src/tron.ts` exactly as a wallet does
 4. **Calculate Size**: protobuf size of the signed transaction + 64 bytes (see `src/fee.ts`)
 5. **Bandwidth**: staked, else free, else burn every byte; sources are never combined. An unactivated recipient can't use free Bandwidth (0.1 TRX burn or staked) and adds 1 TRX
 6. **Multi-signature**: +1 TRX when more than one signature
@@ -338,6 +338,14 @@ For USDT (see `src/trc20.ts`):
 4. **Bandwidth**: the TriggerSmartContract transaction built locally with `fee_limit` (225 TRX, like TronLink), normal rules, no activation fee
 5. **Signatures**: permissions allowed to call contracts (contract type 31)
 6. **Balance**: USDT against the amount; TRX against the total fee
+
+### CPU time
+
+The Workers Free plan allows 10 ms of CPU per request, so the estimate avoids heavy libraries. TronWeb was
+replaced by `src/tron.ts` for that reason: it brought axios, ethers and a protobuf runtime into every request.
+`test/fixtures/tronweb-reference.json` holds addresses and transactions made with TronWeb 6.1.1, and the tests
+check that `src/tron.ts` produces the same bytes. The reference block, expiration and timestamp of a transaction
+always take the same number of bytes, so constants stand in for them and no block is requested.
 
 ## CORS Configuration
 
@@ -381,6 +389,7 @@ Non-secret vars are managed in `wrangler.jsonc` under `env.*.vars`.
 cryptofeecalc-api/
 ├── src/
 │   ├── worker.ts      # Main Cloudflare Worker handler
+│   ├── tron.ts        # Addresses, transaction bytes and TronGrid calls
 │   ├── fee.ts         # Bandwidth and fee math
 │   ├── trc20.ts       # USDT (TRC20) amounts and Energy math
 │   ├── wallet.ts      # Signatures and balance checks

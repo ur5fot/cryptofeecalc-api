@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { TransactionBuilder, Trx } from 'tronweb'
 import worker from '../src/worker'
+import { mockTronNode, type NodeState } from './helpers/tronNode'
 
 const FROM = 'TQn9Y2khEsLJW1ChVWFMSMeRDow5KcbLSE'
 const TO = 'TLsV52sRDL79HXGGm9yzwKibb6BeruhUzy'
@@ -10,15 +10,6 @@ const env = {
   TRON_GRID_ENDPOINT: 'https://api.trongrid.io',
   RATE_LIMITER: { limit: async () => ({ success: true }) }
 } as any
-
-const CHAIN_PARAMS = [
-  { key: 'getTransactionFee', value: 1000 },
-  { key: 'getCreateAccountFee', value: 100000 },
-  { key: 'getCreateNewAccountFeeInSystemContract', value: 1000000 },
-  { key: 'getCreateNewAccountBandwidthRate', value: 1 },
-  { key: 'getMultiSignFee', value: 1000000 },
-  { key: 'getEnergyFee', value: 100 }
-]
 
 const account = (balance: number, ownerThreshold = 1) => ({
   address: '41aa',
@@ -34,43 +25,8 @@ const account = (balance: number, ownerThreshold = 1) => ({
   ]
 })
 
-const word = (value: bigint) => value.toString(16).padStart(64, '0')
-
-interface ChainState {
-  accounts: Record<string, unknown>
-  usdt: Record<string, bigint>
-  energyUsed?: number
-  resources?: Record<string, number>
-  transferThrows?: boolean
-}
-
-const mockChain = (state: ChainState) => {
-  vi.spyOn(Trx.prototype, 'getAccount').mockImplementation(async (address: any) => (state.accounts[address] ?? {}) as any)
-  vi.spyOn(Trx.prototype, 'getAccountResources').mockResolvedValue(
-    (state.resources ?? { freeNetLimit: 600, freeNetUsed: 0, EnergyLimit: 60_000, EnergyUsed: 7_977 }) as any
-  )
-  vi.spyOn(Trx.prototype, 'getChainParameters').mockResolvedValue(CHAIN_PARAMS as any)
-  vi.spyOn(Trx.prototype, 'getCurrentRefBlockParams').mockResolvedValue({
-    ref_block_bytes: 'c3a1',
-    ref_block_hash: '6d2b4f6e9a1c0b77',
-    expiration: 1765548000000,
-    timestamp: 1765547940000
-  } as any)
-  return vi
-    .spyOn(TransactionBuilder.prototype, 'triggerConstantContract')
-    .mockImplementation(async (_contract: any, selector: any, _options: any, params: any) => {
-      if (selector === 'balanceOf(address)') {
-        return { result: { result: true }, constant_result: [word(state.usdt[params[0].value] ?? 0n)] } as any
-      }
-      if (state.transferThrows) throw new Error('REVERT opcode executed')
-      return {
-        result: { result: true },
-        energy_used: state.energyUsed ?? 130_285,
-        energy_penalty: 65_000,
-        constant_result: [word(1n)]
-      } as any
-    })
-}
+const mockChain = (state: NodeState) =>
+  mockTronNode({ resources: { freeNetLimit: 600, freeNetUsed: 0, EnergyLimit: 60_000, EnergyUsed: 7_977 }, ...state })
 
 const estimate = async (body: Record<string, unknown>) => {
   const res = await worker.fetch(
@@ -129,15 +85,15 @@ describe('POST /api/estimate with asset=USDT', () => {
   })
 
   it('flags too little USDT and runs the energy check with the balance it has', async () => {
-    const spy = mockChain({
+    const requests = mockChain({
       accounts: { [FROM]: account(500_000_000), [TO]: { address: '41bb', create_time: 1 } },
       usdt: { [FROM]: 40_000_000n, [TO]: 5n },
       energyUsed: 64_285
     })
     const { data } = await estimate({ amount: '100' })
     expect(data.token).toMatchObject({ sufficientBalance: false, shortfallUnits: '60000000', recipientHasToken: true })
-    const transferCall = spy.mock.calls.find((call) => call[1] === 'transfer(address,uint256)')
-    expect((transferCall?.[3] as any)[1].value).toBe('40000000')
+    const transferCall = requests.find(({ body }) => body?.function_selector === 'transfer(address,uint256)')
+    expect(BigInt('0x' + transferCall?.body.parameter.slice(64))).toBe(40_000_000n)
     expect(data.energy.required).toBe('64285')
   })
 
@@ -171,7 +127,7 @@ describe('POST /api/estimate with asset=USDT', () => {
   })
 
   it('explains when the USDT contract would reject the transfer', async () => {
-    mockChain({ accounts: { [FROM]: account(500_000_000) }, usdt: { [FROM]: 5_000_000n }, transferThrows: true })
+    mockChain({ accounts: { [FROM]: account(500_000_000) }, usdt: { [FROM]: 5_000_000n }, transferReverts: true })
     const { status, data } = await estimate({ amount: '1' })
     expect(status).toBe(400)
     expect(data.error).toMatch(/USDT contract would reject/)

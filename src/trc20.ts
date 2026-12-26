@@ -21,7 +21,11 @@
 
 /** Tether USD (USDT) on TRON mainnet */
 export const USDT_CONTRACT = 'TR7NHqjeKQxGTCi8q8ZY4pL8otSzgjLj6t'
+/** The same address in hex, the way the node takes it */
+export const USDT_CONTRACT_HEX = '41a614f803b6fd780986a42c78ec9c7f77e6ded13c'
 export const USDT_DECIMALS = 6
+/** 1 TRX = 1,000,000 sun */
+export const TRX_DECIMALS = 6
 export const TRANSFER_FUNCTION = 'transfer(address,uint256)'
 export const BALANCE_OF_FUNCTION = 'balanceOf(address)'
 
